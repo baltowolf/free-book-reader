@@ -1,0 +1,475 @@
+package io.github.baltowolf.freebookreader;
+
+import android.app.*;
+import android.app.job.JobScheduler;
+import android.content.*;
+import android.content.pm.ActivityInfo;
+import android.graphics.Color;
+import android.net.Uri;
+import android.os.*;
+import android.view.*;
+import android.webkit.*;
+import android.widget.*;
+import androidx.core.content.FileProvider;
+import androidx.core.view.*;
+import androidx.documentfile.provider.DocumentFile;
+import java.io.*;
+import java.util.*;
+import org.json.*;
+
+public class Main extends Activity {
+  private static final String HOME = "https://reader.invalid/";
+  private WebView web;
+  private Library lib;
+  private boolean ready;
+  private int picker;
+  private long refreshed;
+  private FrameLayout frame;
+  private static final int BOOK = 10,
+      FOLDER = 11,
+      FONT = 12,
+      EXPORT = 13,
+      RESTORE = 14,
+      CLOUD = 15,
+      JOIN = 16;
+
+  @Override
+  public void onCreate(Bundle b) {
+    super.onCreate(b);
+    lib = Library.of(this);
+    frame = new FrameLayout(this);
+    web = new WebView(this);
+    frame.addView(web);
+    setContentView(frame);
+    WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+    ViewCompat.setOnApplyWindowInsetsListener(
+        frame,
+        (v, i) -> {
+          androidx.core.graphics.Insets s =
+              i.getInsets(
+                  WindowInsetsCompat.Type.systemBars()
+                      | WindowInsetsCompat.Type.displayCutout()
+                      | WindowInsetsCompat.Type.ime());
+          v.setPadding(s.left, s.top, s.right, s.bottom);
+          return WindowInsetsCompat.CONSUMED;
+        });
+    theme("#f8f5ed", true);
+    WebSettings s = web.getSettings();
+    s.setJavaScriptEnabled(true);
+    s.setAllowFileAccess(false);
+    s.setAllowContentAccess(false);
+    s.setBlockNetworkLoads(true);
+    s.setCacheMode(WebSettings.LOAD_NO_CACHE);
+    web.addJavascriptInterface(new Bridge(), "Device");
+    if (BuildConfig.DEBUG) {
+      WebView.setWebContentsDebuggingEnabled(true);
+      web.setWebChromeClient(
+          new WebChromeClient() {
+            @Override
+            public boolean onConsoleMessage(ConsoleMessage msg) {
+              android.util.Log.d("FreeReader", msg.message() + " @ " + msg.lineNumber());
+              return true;
+            }
+          });
+    }
+    web.setWebViewClient(
+        new WebViewClient() {
+          @Override
+          public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+            return true;
+          }
+
+          @Override
+          public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest req) {
+            String url = req.getUrl().toString();
+            if (url.startsWith(HOME))
+              try {
+                String path = req.getUrl().getPath().substring(1);
+                if (path.contains("..")) throw new IOException();
+                InputStream in;
+                String type = "application/octet-stream";
+                if (path.matches("book/[a-f0-9]{64}")) in = lib.book(path.substring(5));
+                else if (path.startsWith("font/")) {
+                  in =
+                      new FileInputStream(
+                          new File(lib.dir, "fonts/" + Library.safeName(path.substring(5))));
+                  type = "font/ttf";
+                } else {
+                  if (path.endsWith(".html")) type = "text/html";
+                  else if (path.endsWith(".css")) type = "text/css";
+                  else if (path.endsWith(".js") || path.endsWith(".mjs")) type = "text/javascript";
+                  else if (path.endsWith(".woff2")) type = "font/woff2";
+                  else if (path.endsWith(".wasm")) type = "application/wasm";
+                  in = getAssets().open(path);
+                }
+                return new WebResourceResponse(
+                    type,
+                    type.startsWith("text/") ? "UTF-8" : null,
+                    200,
+                    "OK",
+                    Collections.singletonMap("Cache-Control", "no-store"),
+                    in);
+              } catch (Exception ignored) {
+              }
+            return new WebResourceResponse(
+                "text/plain", "utf-8", 404, "Unavailable", Collections.emptyMap(), null);
+          }
+        });
+    web.loadUrl(HOME + "index.html");
+    if (Build.VERSION.SDK_INT >= 33)
+      getOnBackInvokedDispatcher().registerOnBackInvokedCallback(0, this::back);
+  }
+
+  void theme(String color, boolean light) {
+    frame.setBackgroundColor(Color.parseColor(color));
+    WindowInsetsControllerCompat ctl = WindowCompat.getInsetsController(getWindow(), frame);
+    ctl.setAppearanceLightStatusBars(light);
+    ctl.setAppearanceLightNavigationBars(light);
+  }
+
+  void back() {
+    if (ready) js("back()");
+    else finish();
+  }
+
+  // Devices before API 33 use this entry point. The gesture dispatcher is registered in onCreate.
+  @android.annotation.SuppressLint("GestureBackNavigation")
+  @Override
+  public void onBackPressed() {
+    back();
+  }
+
+  @Override
+  protected void onResume() {
+    super.onResume();
+    if (ready && picker == 0) refresh(false);
+  }
+
+  @Override
+  protected void onDestroy() {
+    ready = false;
+    web.destroy();
+    super.onDestroy();
+  }
+
+  void js(String script) {
+    runOnUiThread(
+        () -> {
+          if (!isDestroyed()) web.evaluateJavascript("window.reader?." + script, null);
+        });
+  }
+
+  void message(String msg) {
+    js("message(" + JSONObject.quote(msg) + ")");
+  }
+
+  interface Task {
+    void run() throws Exception;
+  }
+
+  void job(Task t) {
+    Library.queue.execute(
+        () -> {
+          try {
+            t.run();
+          } catch (Exception e) {
+            if (BuildConfig.DEBUG) android.util.Log.w("FreeReader", "operation", e);
+            js("busy(false)");
+            message(e.getMessage() == null ? "Операция недоступна" : e.getMessage());
+          }
+        });
+  }
+
+  void publish(String id) throws Exception {
+    js("receive(" + JSONObject.quote(lib.state().toString()) + "," + JSONObject.quote(id) + ")");
+  }
+
+  void refresh(boolean force) {
+    job(
+        () -> {
+          if (force || System.currentTimeMillis() - refreshed > 60000) {
+            lib.scan();
+            refreshed = System.currentTimeMillis();
+          }
+          publish("");
+        });
+  }
+
+  void begin() {
+    ready = true;
+    job(
+        () -> {
+          Intent i = getIntent();
+          String id = "";
+          if (this instanceof Window) id = i.getStringExtra("book");
+          else if (Intent.ACTION_VIEW.equals(i.getAction()) && i.getData() != null) {
+            publish("");
+            id = lib.single(i.getData(), true);
+            lib.save();
+          }
+          publish(id);
+          if (!lib.roots().isEmpty()) refresh(true);
+          if (lib.prefs.contains("cloud")) Sync.schedule(this);
+        });
+  }
+
+  void persist(Uri uri, int flags) {
+    if ((flags & Intent.FLAG_GRANT_WRITE_URI_PERMISSION) != 0)
+      lib.resolver.takePersistableUriPermission(
+          uri, Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+    else lib.resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+  }
+
+  void pick(int kind) {
+    boolean create = kind == EXPORT || kind == CLOUD;
+    Intent i =
+        new Intent(
+            kind == FOLDER
+                ? Intent.ACTION_OPEN_DOCUMENT_TREE
+                : create ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT);
+    if (kind != FOLDER)
+      i.addCategory(Intent.CATEGORY_OPENABLE).setType(create ? "application/zip" : "*/*");
+    if (create) i.putExtra(Intent.EXTRA_TITLE, "FreeBookReader.zip");
+    if (kind == BOOK) i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+    i.addFlags(
+        Intent.FLAG_GRANT_READ_URI_PERMISSION
+            | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+    startActivityForResult(i, kind);
+    picker = kind;
+  }
+
+  @Override
+  protected void onActivityResult(int kind, int result, Intent data) {
+    super.onActivityResult(kind, result, data);
+    picker = 0;
+    if (result != RESULT_OK || data == null) return;
+    js("busy(true)");
+    job(
+        () -> {
+          Uri u = data.getData();
+          String open = "";
+          int flags =
+              data.getFlags()
+                  & (Intent.FLAG_GRANT_READ_URI_PERMISSION
+                      | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+          if (kind == FOLDER || kind == CLOUD || kind == JOIN) persist(u, flags);
+          switch (kind) {
+            case BOOK:
+              if (data.getClipData() != null) {
+                int errors = 0;
+                for (int n = 0; n < data.getClipData().getItemCount(); n++)
+                  try {
+                    lib.single(data.getClipData().getItemAt(n).getUri(), true);
+                  } catch (Exception e) {
+                    errors++;
+                  }
+                if (errors > 0) message("Пропущено файлов: " + errors);
+              } else {
+                if ((flags & 2) != 0)
+                  try {
+                    persist(u, flags);
+                  } catch (Exception ignored) {
+                  }
+                open = lib.single(u, true);
+              }
+              lib.save();
+              break;
+            case FOLDER:
+              lib.root(u, true);
+              lib.scan();
+              break;
+            case FONT:
+              String name = Library.safeName(DocumentFile.fromSingleUri(this, u).getName());
+              if (!name.matches("(?i).+\\.(ttf|otf|woff2?)"))
+                throw new IOException("Выберите TTF, OTF или WOFF");
+              File fonts = new File(lib.dir, "fonts");
+              fonts.mkdirs();
+              try (OutputStream out = new FileOutputStream(new File(fonts, name))) {
+                Library.copy(lib.resolver.openInputStream(u), out);
+              }
+              message("Шрифт добавлен");
+              break;
+            case EXPORT:
+            case RESTORE:
+            case CLOUD:
+            case JOIN:
+              boolean cloud = kind == CLOUD || kind == JOIN;
+              if (cloud && (flags & 3) != 3)
+                throw new IOException("Для синхронизации нужен доступ к записи и чтению");
+              Sync.sync(lib, u, kind == RESTORE || kind == JOIN, kind != RESTORE);
+              if (cloud) {
+                lib.prefs
+                    .edit()
+                    .putString("cloud", u.toString())
+                    .putLong("last", System.currentTimeMillis())
+                    .remove("error")
+                    .apply();
+                Sync.schedule(this);
+              }
+              message("Архив обработан");
+              break;
+          }
+          publish(open);
+        });
+  }
+
+  class Bridge {
+    @JavascriptInterface
+    public void post(String op, String json) {
+      try {
+        JSONObject a = new JSONObject(json);
+        switch (op) {
+          case "load":
+            runOnUiThread(Main.this::begin);
+            break;
+          case "save":
+            job(() -> lib.update(a));
+            break;
+          case "scan":
+            refresh(true);
+            break;
+          case "manage":
+            job(
+                () -> {
+                  lib.manage(a);
+                  publish("");
+                });
+            break;
+          case "detach":
+            job(
+                () -> {
+                  lib.root(Uri.parse(a.getString("uri")), false);
+                  lib.scan();
+                  publish("");
+                });
+            break;
+          case "sync":
+            job(
+                () -> {
+                  Sync.sync(lib, Uri.parse(lib.prefs.getString("cloud", "")), true, true);
+                  publish("");
+                  message("Данные обновлены");
+                });
+            break;
+          case "disconnect":
+            job(
+                () -> {
+                  getSystemService(JobScheduler.class).cancel(71);
+                  lib.prefs.edit().remove("cloud").remove("last").remove("error").apply();
+                  publish("");
+                });
+            break;
+          default:
+            runOnUiThread(
+                () -> {
+                  try {
+                    ui(op, a);
+                  } catch (Exception e) {
+                    message("Действие недоступно: " + e.getMessage());
+                  }
+                });
+        }
+      } catch (Exception e) {
+        message("Ошибка данных");
+      }
+    }
+  }
+
+  void ui(String op, JSONObject a) throws Exception {
+    String text = a.optString("text");
+    switch (op) {
+      case "pick":
+        pick(a.getInt("kind"));
+        break;
+      case "exit":
+        finish();
+        break;
+      case "window":
+        startActivity(
+            new Intent(this, Window.class)
+                .putExtra("book", a.getString("id"))
+                .addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_DOCUMENT
+                        | Intent.FLAG_ACTIVITY_MULTIPLE_TASK
+                        | Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT
+                        | Intent.FLAG_ACTIVITY_NEW_TASK));
+        break;
+      case "display":
+        theme(a.getString("bg"), a.getBoolean("light"));
+        WindowManager.LayoutParams p = getWindow().getAttributes();
+        p.screenBrightness = (float) a.optDouble("brightness", -1);
+        getWindow().setAttributes(p);
+        int o = a.optInt("orientation");
+        setRequestedOrientation(
+            o == 1
+                ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                : o == 2
+                    ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+        web.setKeepScreenOn(a.optBoolean("awake"));
+        break;
+      case "copy":
+        getSystemService(ClipboardManager.class)
+            .setPrimaryClip(ClipData.newPlainText("Текст", text));
+        break;
+      case "text":
+        startActivity(
+            Intent.createChooser(
+                new Intent(Intent.ACTION_SEND)
+                    .setType("text/plain")
+                    .putExtra(Intent.EXTRA_TEXT, text),
+                null));
+        break;
+      case "translate":
+        startActivity(
+            Intent.createChooser(
+                new Intent(Intent.ACTION_PROCESS_TEXT)
+                    .setType("text/plain")
+                    .putExtra(Intent.EXTRA_PROCESS_TEXT, text)
+                    .putExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, true),
+                "Перевод и словари"));
+        break;
+      case "share":
+        Uri u = lib.node(a.getString("uri")).getUri();
+        if ("file".equals(u.getScheme()))
+          u = FileProvider.getUriForFile(this, getPackageName() + ".files", new File(u.getPath()));
+        startActivity(
+            Intent.createChooser(
+                new Intent(Intent.ACTION_SEND)
+                    .setType("*/*")
+                    .putExtra(Intent.EXTRA_STREAM, u)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),
+                null));
+        break;
+      case "site":
+        startActivity(
+            new Intent(
+                Intent.ACTION_VIEW, Uri.parse("https://github.com/baltowolf/free-book-reader")));
+        break;
+      case "donate":
+        if (BuildConfig.DONATE.startsWith("https://"))
+          startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(BuildConfig.DONATE)));
+        break;
+      case "voices":
+        startActivity(new Intent(android.speech.tts.TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA));
+        break;
+      case "stop":
+        stopService(new Intent(this, Speech.class));
+        break;
+      case "speak":
+        if (Build.VERSION.SDK_INT >= 33
+            && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                != android.content.pm.PackageManager.PERMISSION_GRANTED)
+          requestPermissions(new String[] {"android.permission.POST_NOTIFICATIONS"}, 88);
+        Speech.content = text;
+        startForegroundService(
+            new Intent(this, Speech.class)
+                .putExtra("title", a.getString("title"))
+                .putExtra("rate", (float) a.optDouble("rate", 1))
+                .putExtra("lang", a.optString("lang"))
+                .putExtra("timer", a.optInt("timer")));
+        break;
+    }
+  }
+}
