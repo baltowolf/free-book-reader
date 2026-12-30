@@ -20,6 +20,12 @@ final class DriveApi {
   private final Connector connector;
   private final String token;
 
+  static final class MissingFile extends IOException {
+    MissingFile() {
+      super("Файл Google Диска больше не доступен (HTTP 404).");
+    }
+  }
+
   static class Unauthorized extends IOException {
     Unauthorized() {
       super("Google отклонил доступ. Повторите вход.");
@@ -72,6 +78,7 @@ final class DriveApi {
       }
       int status = conn.getResponseCode();
       if (status == 401) throw new Unauthorized();
+      if (status == 404 && "GET".equals(method)) throw new MissingFile();
       if (status == 403)
         throw new IOException(
             "Google Диск отказал в доступе. Проверьте разрешение и свободное место.");

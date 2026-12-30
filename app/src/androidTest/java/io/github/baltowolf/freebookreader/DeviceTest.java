@@ -350,6 +350,24 @@ public class DeviceTest extends Instrumentation {
               + " label').innerText)+17);q('.sheet .primary').click()");
       until("q('nav')");
       result.append(" kids");
+      if (Build.VERSION.SDK_INT >= 29) {
+        WebView previous = web;
+        boolean[] terminated = {false};
+        runOnMainSync(
+            () -> {
+              android.webkit.WebViewRenderProcess renderer = previous.getWebViewRenderProcess();
+              terminated[0] = renderer != null && renderer.terminate();
+            });
+        if (!terminated[0]) throw new AssertionError("renderer termination");
+        for (int i = 0; i < 100; i++) {
+          runOnMainSync(() -> web = find(activity.getWindow().getDecorView()));
+          if (web != null && web != previous) break;
+          Thread.sleep(100);
+        }
+        if (web == null || web == previous) throw new AssertionError("renderer recovery");
+        until("document.querySelector('nav') && document.querySelectorAll('.book').length>1");
+        result.append(" renderer-recovery");
+      }
       out.putString("stream", "\nPASS" + result + "\n");
       finish(Activity.RESULT_OK, out);
     } catch (Throwable e) {

@@ -23,6 +23,8 @@ import org.json.*;
 public class Main extends Activity {
   private static final String HOME = "https://reader.invalid/";
   private WebView web;
+  private boolean resumed, initialised;
+  private long lastRecovery;
   private volatile Library lib;
   private boolean ready;
   private int picker;
@@ -60,8 +62,6 @@ public class Main extends Activity {
     if (b != null) picker = b.getInt("picker");
     Library.queue.execute(() -> lib = Library.of(this));
     frame = new FrameLayout(this);
-    web = new WebView(this);
-    frame.addView(web);
     setContentView(frame);
     WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
     ViewCompat.setOnApplyWindowInsetsListener(
@@ -75,6 +75,16 @@ public class Main extends Activity {
           v.setPadding(s.left, s.top, s.right, s.bottom);
           return WindowInsetsCompat.CONSUMED;
         });
+    createReader();
+    if (Build.VERSION.SDK_INT >= 33)
+      getOnBackInvokedDispatcher().registerOnBackInvokedCallback(0, this::back);
+  }
+
+  private void createReader() {
+    if (web != null || isFinishing() || isDestroyed()) return;
+    frame.removeAllViews();
+    web = new WebView(this);
+    frame.addView(web);
     theme("#f8f5ed", true);
     WebSettings s = web.getSettings();
     enableReaderScripts(s);
@@ -96,6 +106,28 @@ public class Main extends Activity {
     }
     web.setWebViewClient(
         new WebViewClient() {
+          @Override
+          public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+            if (view != web) return true;
+            ready = false;
+            web = null;
+            frame.removeView(view);
+            view.destroy();
+            // Never reopen a failed page in a crash loop. Defer background recovery
+            // until the user returns, so sync can finish without a renderer.
+            Button retry = new Button(Main.this);
+            retry.setText(R.string.reopen_library);
+            retry.setOnClickListener(v -> createReader());
+            frame.addView(
+                retry,
+                new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.CENTER));
+            if (!detail.didCrash()) frame.post(Main.this::recoverReader);
+            return true;
+          }
+
           @Override
           public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
             return true;
@@ -143,8 +175,14 @@ public class Main extends Activity {
           }
         });
     web.loadUrl(HOME + "index.html");
-    if (Build.VERSION.SDK_INT >= 33)
-      getOnBackInvokedDispatcher().registerOnBackInvokedCallback(0, this::back);
+  }
+
+  private void recoverReader() {
+    long now = SystemClock.elapsedRealtime();
+    if (web == null && resumed && (lastRecovery == 0 || now - lastRecovery > 60000)) {
+      lastRecovery = now;
+      createReader();
+    }
   }
 
   // Scripts are bundled assets. Block network, file/content URLs and all navigation.
@@ -192,8 +230,16 @@ public class Main extends Activity {
   }
 
   @Override
+  protected void onPause() {
+    resumed = false;
+    super.onPause();
+  }
+
+  @Override
   protected void onResume() {
     super.onResume();
+    resumed = true;
+    recoverReader();
     if (lib == null) return;
     if (storageRequested && Build.VERSION.SDK_INT >= 30) updateStorage();
     else if (ready && picker == 0) refresh(false);
@@ -202,14 +248,19 @@ public class Main extends Activity {
   @Override
   protected void onDestroy() {
     ready = false;
-    web.destroy();
+    if (web != null) {
+      frame.removeView(web);
+      web.destroy();
+      web = null;
+    }
     super.onDestroy();
   }
 
   void js(String script) {
     runOnUiThread(
         () -> {
-          if (!isDestroyed()) web.evaluateJavascript("window.reader?." + script, null);
+          if (!isDestroyed() && web != null)
+            web.evaluateJavascript("window.reader?." + script, null);
         });
   }
 
@@ -250,14 +301,18 @@ public class Main extends Activity {
   }
 
   void begin() {
+    if (web == null) return;
     ready = true;
+    boolean first = !initialised;
+    initialised = true;
     job(
         () -> {
           lib = Library.of(this);
           Intent i = getIntent();
           String id = "";
           if (this instanceof Window) id = i.getStringExtra("book");
-          else if ("[]".equals(lib.prefs.getString("kids", "[]"))
+          else if (first
+              && "[]".equals(lib.prefs.getString("kids", "[]"))
               && Intent.ACTION_VIEW.equals(i.getAction())
               && i.getData() != null) {
             publish("");
@@ -637,7 +692,7 @@ public class Main extends Activity {
                 : o == 2
                     ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                     : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
-        web.setKeepScreenOn(a.optBoolean("awake"));
+        if (web != null) web.setKeepScreenOn(a.optBoolean("awake"));
         break;
       case "copy":
         getSystemService(ClipboardManager.class)

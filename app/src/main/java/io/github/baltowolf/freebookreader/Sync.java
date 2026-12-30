@@ -15,7 +15,8 @@ public class Sync extends JobService {
   static final int MAX_INDEX = 64 * 1024 * 1024;
   static final long INTERVAL = 30 * 60 * 1000L, DRIVE_INTERVAL = 15 * 60 * 1000L;
   static final long AFTER_CHANGE = 60_000L;
-  static final int PERIODIC = 71, PUSH = 72;
+  static final int PERIODIC = 71, PUSH = 72, RECHECK = 73, RECOVERY = 74;
+  static final long AFTER_PUBLISH = 90_000L;
   static final String INDEX = "free-reader-v1.json";
   static final String BOOK = "[0-9a-f]{64}";
 
@@ -28,7 +29,13 @@ public class Sync extends JobService {
             .setExtras(extras)
             .setRequiredNetworkType(drive ? JobInfo.NETWORK_TYPE_ANY : JobInfo.NETWORK_TYPE_NONE);
     if (id == PERIODIC) job.setPeriodic(drive ? DRIVE_INTERVAL : INTERVAL);
-    else job.setMinimumLatency(AFTER_CHANGE);
+    else {
+      long delay = id == RECOVERY ? 130_000L : id == RECHECK ? AFTER_PUBLISH : AFTER_CHANGE;
+      job.setMinimumLatency(delay);
+      // Allow Android to batch network access within a window. An expired
+      // deadline can lift the network constraint, so check again in Work.
+      if (drive) job.setOverrideDeadline(id == RECOVERY ? 145_000L : delay + 60_000L);
+    }
     return job.build();
   }
 
@@ -39,7 +46,10 @@ public class Sync extends JobService {
         && saved.getExtras().containsKey("drive")
         && saved.getExtras().getBoolean("drive") == wanted.getExtras().getBoolean("drive")
         && saved.isPeriodic() == wanted.isPeriodic()
-        && (!wanted.isPeriodic() || saved.getIntervalMillis() == wanted.getIntervalMillis());
+        && (wanted.isPeriodic()
+            ? saved.getIntervalMillis() == wanted.getIntervalMillis()
+            : saved.getMinLatencyMillis() == wanted.getMinLatencyMillis()
+                && saved.getMaxExecutionDelayMillis() == wanted.getMaxExecutionDelayMillis());
   }
 
   static void schedule(Context c) {
@@ -59,18 +69,29 @@ public class Sync extends JobService {
     if (!pending) l.prefs.edit().putBoolean("pendingSync", true).apply();
     JobScheduler js = l.ctx.getSystemService(JobScheduler.class);
     JobInfo push = plan(l.ctx, DriveSync.enabled(l), PUSH);
-    if (!pending || !matches(js.getPendingJob(PUSH), push)) js.schedule(push);
+    if (!pending || !matches(js.getPendingJob(PUSH), push)) {
+      js.schedule(push);
+      // A killed process may leave Android's retry with no deadline. Keep
+      // one independent attempt until any exchange commits this batch.
+      if (DriveSync.enabled(l)) js.schedule(plan(l.ctx, true, RECOVERY));
+    }
   }
 
   static void disconnect(Library l) {
     JobScheduler js = l.ctx.getSystemService(JobScheduler.class);
     js.cancel(PERIODIC);
     js.cancel(PUSH);
+    js.cancel(RECHECK);
+    js.cancel(RECOVERY);
     l.prefs
         .edit()
         .remove("cloud")
         .remove("pendingSync")
         .remove("lastPush")
+        .remove("lastRecheck")
+        .remove("driveBookmarkCreated")
+        .remove("driveBookmarkReceived")
+        .remove("drivePublished")
         .remove("lastPeriodic")
         .remove("driveReceived")
         .remove("driveSent")
@@ -88,25 +109,53 @@ public class Sync extends JobService {
     SharedPreferences.Editor change =
         l.prefs.edit().putLong("last", now).remove("error").remove("pendingSync");
     if (job == PERIODIC) change.putLong("lastPeriodic", now);
-    if (job == PUSH) change.putLong("lastPush", now);
+    if (job == PUSH || job == RECOVERY) change.putLong("lastPush", now);
+    if (job == RECHECK) change.putLong("lastRecheck", now);
     change.apply();
+    JobScheduler js = l.ctx.getSystemService(JobScheduler.class);
+    if (DriveSync.enabled(l)) {
+      if (job != PUSH) js.cancel(PUSH);
+      if (job != RECOVERY) js.cancel(RECOVERY);
+    }
   }
 
   static void run(Library l) throws Exception {
     run(l, 0);
   }
 
+  static boolean needsRecheck(Library l, int job) {
+    return (job == PUSH
+            || job == RECOVERY
+            || (job == PERIODIC && l.prefs.getBoolean("pendingSync", false)))
+        && DriveSync.enabled(l)
+        && l.prefs.getInt("driveDevices", 0) > 1
+        && l.prefs.getBoolean("drivePublished", false);
+  }
+
   private static void run(Library l, int job) throws Exception {
     if (!l.prefs.contains("cloud")) return;
+    if (job == RECOVERY && (!DriveSync.enabled(l) || !l.prefs.getBoolean("pendingSync", false)))
+      return;
+    if (job == RECHECK && (!DriveSync.enabled(l) || l.prefs.getBoolean("pendingSync", false)))
+      return;
     try {
       l.scan(false);
       Uri target = Uri.parse(l.prefs.getString("cloud", ""));
       if (DriveSync.enabled(l)) DriveSync.run(l, null);
       else if (l.prefs.getBoolean("treeSync", false)) FolderSync.run(l, target);
       else sync(l, target, true, true);
+      boolean recheck = needsRecheck(l, job);
       completed(l, job);
+      // Both devices can finish listing before either publishes. One delayed
+      // check after the last write picks up the peer's changes without polling.
+      if (recheck) {
+        JobScheduler js = l.ctx.getSystemService(JobScheduler.class);
+        js.schedule(plan(l.ctx, true, RECHECK));
+      }
     } catch (Exception e) {
       if (Thread.currentThread().isInterrupted()) throw e;
+      if (job != RECOVERY && DriveSync.LOGIN.equals(e.getMessage()))
+        l.ctx.getSystemService(JobScheduler.class).cancel(RECOVERY);
       l.prefs
           .edit()
           .putString("error", e.getMessage() == null ? "Проверьте доступ к облаку" : e.getMessage())
@@ -131,7 +180,12 @@ public class Sync extends JobService {
       int id = params.getJobId();
       boolean retry = false;
       try {
-        Sync.run(Library.of(Sync.this), id);
+        Library library = Library.of(Sync.this);
+        if (params.isOverrideDeadlineExpired()
+            && DriveSync.enabled(library)
+            && getSystemService(android.net.ConnectivityManager.class).getActiveNetwork() == null) {
+          retry = id == PUSH || id == RECHECK;
+        } else Sync.run(library, id);
       } catch (Exception failure) {
         retry = id == PUSH && !DriveSync.LOGIN.equals(failure.getMessage());
       }

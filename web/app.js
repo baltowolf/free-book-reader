@@ -646,7 +646,7 @@ function more() {
           .join('') || '<p>Нет скрытых книг</p>',
       ),
     ) +
-    '<h3>Free Book Reader · 0.5.0</h3>' +
+    '<h3>Free Book Reader · 0.6.0</h3>' +
     row('HandHeart', 'Поддержать проект', () =>
       sheet(
         'Поддержать проект',
@@ -669,6 +669,8 @@ function autoStatus() {
     ${state.pendingSync ? '<p>Изменения ожидают отправки</p>' : ''}
     <div>После изменений <span>${format(state.lastPush)}</span></div>
     <div>По расписанию <span>${format(state.lastPeriodic)}</span></div>
+    ${state.drive && state.lastRecheck ? `<div>Встречная проверка <span>${format(state.lastRecheck)}</span></div>` : ''}
+    ${state.drive && state.driveBookmarkReceived ? `<details><summary>Последняя полученная закладка</summary><div>Создана <span>${format(state.driveBookmarkCreated)}</span></div><div>Получена <span>${format(state.driveBookmarkReceived)}</span></div><small>Время создания зависит от часов другого устройства.</small></details>` : ''}
     <small>Интервал проверки — ${state.drive ? 15 : 30} мин. Время запуска выбирает Android.</small>
     </section>`
 }

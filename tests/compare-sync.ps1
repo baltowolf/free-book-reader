@@ -25,7 +25,7 @@ function Read-ReaderSnapshot([string]$Path, [string[]]$Ids) {
             if ($hash -ne $id) { throw "Incorrect file contents for $id" }
             $marks = @($data.Values | Where-Object { $_.book -eq $id -and $_.id -like 'mark-*' } |
                 Sort-Object -Property id |
-                Select-Object id,type,member,page,offset,length,quote,comment,color,deleted)
+                Select-Object id,type,at,member,page,offset,length,quote,comment,color,deleted)
             [pscustomobject]@{
                 Id = $id
                 Page = 1 + [int]$book.page

@@ -1077,3 +1077,24 @@ output {
   color: #82431b;
   margin: 6px 0;
 }
+.auto-status details {
+  margin: 10px 0;
+}
+.auto-status summary {
+  cursor: pointer;
+  padding: 6px 0;
+  font-weight: 600;
+}
+.loading-library {
+  min-height: 80vh;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 14px;
+  color: #153f36;
+}
+.loading-library strong {
+  font:
+    1.55rem Georgia,
+    serif;
+}

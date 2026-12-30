@@ -23,7 +23,8 @@ final class DriveTest {
     final Map<String, JSONObject> files = new LinkedHashMap<>();
     final Map<String, byte[]> bytes = new HashMap<>();
     String account = "reader-A", name;
-    int serial, chunks, pageReads, fail;
+    int serial, chunks, pageReads, fail, stale;
+    JSONArray earlierListing;
     boolean interrupt, wrongHost;
     long total;
     ByteArrayOutputStream data;
@@ -120,7 +121,13 @@ final class DriveTest {
               pageReads++;
               if (query.contains("pageToken=")) {
                 check(query.contains("next%2Fpage"), "encoded token");
-                reply(new JSONObject().put("files", new JSONArray(files.values())));
+                reply(
+                    new JSONObject()
+                        .put(
+                            "files",
+                            earlierListing == null
+                                ? new JSONArray(files.values())
+                                : earlierListing));
               } else
                 reply(
                     new JSONObject()
@@ -134,7 +141,12 @@ final class DriveTest {
                 bytes.remove(id);
                 return responseCode = 204;
               }
-              check("alt=media".equals(query) && bytes.containsKey(id), "download");
+              if (stale > 0 && files.get(id).getString("name").startsWith("catalog-")) {
+                stale--;
+                return responseCode = 404;
+              }
+              if (!bytes.containsKey(id)) return responseCode = 404;
+              check("alt=media".equals(query), "download");
               result = bytes.get(id);
             }
             return responseCode = 200;
@@ -263,6 +275,78 @@ final class DriveTest {
     check(
         Library.digest(new FileInputStream(localFont)).equals(DriveSync.hash(font)), "font retry");
     log.append(" drive-stats+font-integrity");
+    int pages = server.pageReads;
+    server.stale = 1;
+    DriveSync.exchange(a, api);
+    check(server.pageReads == pages + 4, "stale catalog retry");
+    pages = server.pageReads;
+    String saved = a.rows.toString();
+    server.stale = 2;
+    refused(() -> DriveSync.exchange(a, api));
+    check(
+        server.pageReads == pages + 4 && saved.equals(a.rows.toString()),
+        "bounded retry / rollback");
+
+    // Simulate overlapping listings: B reads an earlier view without A's new index.
+    String deviceA = "catalog-" + DriveSync.device(a) + "-";
+    JSONObject markA =
+        new JSONObject()
+            .put("id", "mark-A")
+            .put("book", key)
+            .put("at", 100L)
+            .put("type", "Закладка");
+    JSONObject markB = TransferTest.clone(markA).put("id", "mark-B").put("at", 200L);
+    a.update(markA);
+    b.update(markB);
+    DriveSync.exchange(a, api);
+    check(
+        Sync.needsRecheck(a, Sync.PUSH)
+            && Sync.needsRecheck(a, Sync.RECOVERY)
+            && !Sync.needsRecheck(a, Sync.RECHECK)
+            && Sync.needsRecheck(a, Sync.PERIODIC),
+        "recheck after periodic upload of a pending edit");
+    android.app.job.JobScheduler scheduler = c.getSystemService(android.app.job.JobScheduler.class);
+    JobInfo recovery = scheduler.getPendingJob(Sync.RECOVERY);
+    check(
+        recovery != null
+            && recovery.getMinLatencyMillis() == 130000
+            && recovery.getMaxExecutionDelayMillis() == 145000
+            && recovery.isPersisted(),
+        "pending recovery");
+    Sync.completed(a, 0);
+    check(
+        scheduler.getPendingJob(Sync.RECOVERY) == null
+            && scheduler.getPendingJob(Sync.PUSH) == null,
+        "cancel pending attempts after successful exchange");
+    check(!Sync.needsRecheck(a, Sync.PERIODIC), "no recheck loop");
+    server.earlierListing = new JSONArray();
+    for (JSONObject f : server.files.values())
+      if (!f.getString("name").startsWith(deviceA)) server.earlierListing.put(f);
+    DriveSync.exchange(b, api);
+    server.earlierListing = null;
+    check(!a.rows.has("mark-B") && !b.rows.has("mark-A"), "independent changes");
+    DriveSync.exchange(a, api);
+    DriveSync.exchange(b, api);
+    check(a.rows.has("mark-B") && b.rows.has("mark-A"), "concurrent bookmarks");
+    long received = a.state().getLong("driveBookmarkReceived");
+    check(
+        received > 0
+            && a.state().getLong("driveBookmarkCreated") == 200L
+            && b.state().getLong("driveBookmarkCreated") == 100L,
+        "new bookmark receipt");
+    DriveSync.exchange(a, api);
+    check(
+        received == a.state().getLong("driveBookmarkReceived") && !Sync.needsRecheck(a, Sync.PUSH),
+        "idempotent receipt");
+    check(!Sync.exportIndex(a).toString().contains("driveBookmark"), "local time in manifest");
+    JobInfo recheck = Sync.plan(c, true, Sync.RECHECK);
+    check(
+        recheck.getMinLatencyMillis() == 90000
+            && recheck.getMaxExecutionDelayMillis() == 150000
+            && !recheck.isPeriodic()
+            && recheck.isPersisted(),
+        "one delayed recheck");
+    log.append(" stale-catalog+concurrent-bookmarks+recheck");
     JobInfo periodic = Sync.plan(c, true, Sync.PERIODIC);
     JobInfo push = Sync.plan(c, true, Sync.PUSH);
     JobInfo local = Sync.plan(c, false, Sync.PERIODIC);
@@ -281,7 +365,8 @@ final class DriveTest {
         !push.isPeriodic()
             && push.isPersisted()
             && push.getMinLatencyMillis() == 60000
-            && push.getMaxExecutionDelayMillis() == 0,
+            && push.getMaxExecutionDelayMillis() == 120000
+            && Sync.plan(c, false, Sync.PUSH).getMaxExecutionDelayMillis() == 0,
         "change scheduling");
     if (android.os.Build.VERSION.SDK_INT >= 28)
       check(
@@ -321,7 +406,14 @@ final class DriveTest {
             && last > 0
             && a.state().getLong("lastPeriodic") == last,
         "separate status");
-    log.append(" drive-schedule+retry+timestamps");
+    Sync.changed(a);
+    Sync.completed(a, Sync.RECOVERY);
+    check(
+        scheduler.getPendingJob(Sync.PUSH) == null
+            && !a.state().getBoolean("pendingSync")
+            && a.state().getLong("lastPush") >= first,
+        "recovered queue");
+    log.append(" drive-schedule+retry+recovery+timestamps");
     Sync.disconnect(a);
     check(
         a.state().getLong("lastPush") == 0 && a.state().getLong("lastPeriodic") == 0,
@@ -334,6 +426,9 @@ final class DriveTest {
     check(
         !a.prefs.contains("driveEmail") && !a.prefs.contains("driveOwner") && !DriveSync.enabled(a),
         "disconnect");
+    check(
+        a.state().getLong("driveBookmarkReceived") == 0 && a.state().getLong("lastRecheck") == 0,
+        "clear receipt");
     log.append(" drive-checksum+disconnect");
   }
 }

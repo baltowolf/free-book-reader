@@ -130,6 +130,24 @@ final class DriveSync {
     String owner = user.optString("permissionId", "");
     if (owner.isEmpty() || !owner.equals(l.prefs.getString("driveOwner", owner)))
       throw new IOException("Выбран другой аккаунт Google. Сначала отключите прежнее подключение.");
+    // A peer may replace its old catalog between files.list and files.get.
+    // Retry a fresh listing once, before applying anything to the local library.
+    try {
+      exchangeSnapshot(l, drive, user);
+    } catch (StaleCatalog gone) {
+      exchangeSnapshot(l, drive, user);
+    }
+  }
+
+  private static final class StaleCatalog extends IOException {
+    StaleCatalog() {
+      super("Каталог на другом устройстве изменился. Повторите обмен позже.");
+    }
+  }
+
+  private static void exchangeSnapshot(Library l, DriveApi drive, JSONObject user)
+      throws Exception {
+    String owner = user.getString("permissionId");
     String prefix = "catalog-" + device(l) + "-";
     JSONObject incoming = new JSONObject();
     Map<String, String> books = new HashMap<>();
@@ -145,7 +163,12 @@ final class DriveSync {
       if (name.matches("catalog-[a-f0-9-]{36}-[a-f0-9]{64}\\.json")) {
         if (!name.endsWith("-" + digest + ".json") || digest.length() != 64)
           throw new IOException("Повреждён индекс Google Диска");
-        JSONObject index = Sync.parse(drive.download(id), digest);
+        JSONObject index;
+        try {
+          index = Sync.parse(drive.download(id), digest);
+        } catch (DriveApi.MissingFile gone) {
+          throw new StaleCatalog();
+        }
         for (Iterator<String> it = index.keys(); it.hasNext(); ) {
           String key = it.next();
           incoming.put(key, Revisions.merge(incoming.optJSONObject(key), index.getJSONObject(key)));
@@ -168,6 +191,15 @@ final class DriveSync {
             });
       }
     }
+    // Local receipt time is recorded only for newly imported bookmarks.
+    long created = 0;
+    for (Iterator<String> it = incoming.keys(); it.hasNext(); ) {
+      String id = it.next();
+      if (!id.startsWith("mark-") || l.rows.has(id)) continue;
+      JSONObject m = incoming.getJSONObject(id);
+      if (!m.optBoolean("deleted") && "Закладка".equals(m.optString("type")))
+        created = Math.max(created, m.optLong("at"));
+    }
     Sync.merge(
         l,
         incoming,
@@ -181,6 +213,12 @@ final class DriveSync {
           return drive.download(id);
         },
         fonts);
+    if (created > 0)
+      l.prefs
+          .edit()
+          .putLong("driveBookmarkCreated", created)
+          .putLong("driveBookmarkReceived", System.currentTimeMillis())
+          .apply();
     JSONObject catalog = Sync.exportIndex(l);
     for (Iterator<String> it = catalog.keys(); it.hasNext(); ) {
       String key = it.next();
@@ -203,8 +241,8 @@ final class DriveSync {
     if (data.length > Sync.MAX_INDEX) throw new IOException("Каталог превышает 64 МиБ");
     String digest = hash(data);
     String next = prefix + digest + ".json";
-    if (!own.containsValue(next))
-      drive.upload(next, new ByteArrayInputStream(data), data.length, digest);
+    boolean published = !own.containsValue(next);
+    if (published) drive.upload(next, new ByteArrayInputStream(data), data.length, digest);
     // Delete only our own superseded manifests after Drive verified the replacement.
     for (Map.Entry<String, String> old : own.entrySet())
       if (!old.getValue().equals(next)) drive.removeIndex(old.getKey());
@@ -213,6 +251,7 @@ final class DriveSync {
         .putInt("driveReceived", received[0])
         .putInt("driveSent", sent)
         .putInt("driveDevices", devices.size())
+        .putBoolean("drivePublished", published)
         .putString("driveOwner", owner)
         .putString("driveEmail", user.optString("emailAddress", ""))
         .putString("cloud", TARGET)

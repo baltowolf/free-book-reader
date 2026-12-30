@@ -26,12 +26,12 @@ do {
     $constraints = @()
     $current = $null
     foreach ($line in $jobs) {
-        if ($line -match '^\s*JOB #\S+/(71|72): \S+ io\.github\.baltowolf\.freebookreader/\.Sync') {
+        if ($line -match '^\s*JOB #\S+/(71|72|73|74): \S+ io\.github\.baltowolf\.freebookreader/\.Sync') {
             $current = $Matches[1]
         } elseif ($current -and $line -match '^\s*Unsatisfied constraints:\s*([A-Z_ ]*)') {
             $constraints += "$current $($Matches[1].Trim())".Trim()
             $current = $null
-        } elseif ($line -match '\s(START(?:-P)?|STOP(?:-P)?): #\S+/(71|72) io\.github\.baltowolf\.freebookreader/\.Sync') {
+        } elseif ($line -match '\s(START(?:-P)?|STOP(?:-P)?): #\S+/(71|72|73|74) io\.github\.baltowolf\.freebookreader/\.Sync') {
             $events += "$($Matches[2]) $($Matches[1])"
         }
     }
