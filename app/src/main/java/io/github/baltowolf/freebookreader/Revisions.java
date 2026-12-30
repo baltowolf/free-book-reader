@@ -62,8 +62,14 @@ final class Revisions {
   static JSONObject merge(JSONObject local, JSONObject remote) throws Exception {
     if (local == null) return remote;
     JSONObject result = new JSONObject(local.toString());
-    if (remote.optString("id").startsWith("mark-"))
-      return remote.optLong("changed") > local.optLong("changed") ? remote : result;
+    if (remote.optString("id").startsWith("mark-")) {
+      long delta = Long.compare(remote.optLong("changed"), local.optLong("changed"));
+      if (delta != 0) return delta > 0 ? remote : result;
+      // Concurrent removal must win even if both devices wrote in the same millisecond.
+      if (remote.optBoolean("deleted") != local.optBoolean("deleted"))
+        return remote.optBoolean("deleted") ? remote : result;
+      return remote.toString().compareTo(local.toString()) > 0 ? remote : result;
+    }
     JSONObject clocks = new JSONObject();
     Set<String> keys = new TreeSet<>();
     for (Iterator<String> it = local.keys(); it.hasNext(); ) keys.add(it.next());

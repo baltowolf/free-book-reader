@@ -168,6 +168,31 @@ public class DeviceTest extends Instrumentation {
       runOnMainSync(() -> web = find(activity.getWindow().getDecorView()));
       until("document.querySelector('.book')");
       js("window.q=s=>document.querySelector(s)");
+      js("q('nav [aria-label=Ещё]').click();q('.page .row').click()");
+      until("q('.sheet h2')?.innerText==='Синхронизация'");
+      ReaderApp app = (ReaderApp) c.getApplicationContext();
+      lib.prefs.edit().putString("error", "test connection failure").apply();
+      app.notifySync();
+      until("q('.sheet')?.innerText.includes('test connection failure')");
+      lib.prefs
+          .edit()
+          .remove("error")
+          .putString("cloud", DriveSync.TARGET)
+          .putInt("driveDevices", 2)
+          .putInt("driveReceived", 3)
+          .putInt("driveSent", 1)
+          .putLong("last", System.currentTimeMillis())
+          .apply();
+      app.notifySync();
+      until(
+          "q('.sheet')?.innerText.includes('Получено книг · 3') &&"
+              + " q('.sheet').innerText.includes('Отправлено · 1') &&"
+              + " !q('.sheet').innerText.includes('test connection failure')");
+      Sync.disconnect(lib);
+      app.notifySync();
+      until("q('.sheet')?.innerText.includes('Подключите один способ')");
+      js("window.reader.back();q('nav [aria-label=Библиотека]').click()");
+      result.append(" background-status");
       for (String ext : cases) {
         String choose =
             "Array.from(document.querySelectorAll('.book')).find(el=>!el.innerText.includes('Часы"

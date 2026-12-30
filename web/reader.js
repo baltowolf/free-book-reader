@@ -152,7 +152,7 @@ export async function openBook(b, after, mark, listen = false) {
     if (!b.edited && !member)
       for (const k of ['title', 'author', 'series', 'lang', 'description'])
         if (doc[k] && typeof doc[k] === 'string') b[k] = doc[k]
-    b.read = Date.now()
+    b.read = Math.max(Date.now(), Number(b.read || 0) + 1)
     if (b.status !== 'Прочитано') b.status = 'Читаю'
     $('#home').hidden = true
     $('#reading').hidden = false
@@ -461,7 +461,7 @@ function progress() {
     page,
     offset: retainedOffset,
     percent: pct,
-    read: Date.now(),
+    read: Math.max(Date.now(), Number(book.read || 0) + 1),
     history: past,
     zoom,
     crop,

@@ -187,9 +187,17 @@ final class DriveTest {
     check(
         Library.digest(b.book(key)).equals(key) && b.rows.getJSONObject(key).getInt("page") == 3,
         "restored book");
+    check(
+        a.state().getInt("driveSent") == 1
+            && b.state().getInt("driveReceived") == 1
+            && b.state().getInt("driveDevices") == 2,
+        "transfer counts");
     int count = server.serial;
     DriveSync.exchange(b, api);
     check(count == server.serial, "no unchanged uploads");
+    check(
+        b.state().getInt("driveReceived") == 0 && b.state().getInt("driveSent") == 0,
+        "unchanged counts");
     log.append(" drive-scope+chunks+pagination+restore");
     JSONObject row = b.rows.getJSONObject(key);
     row.put("page", 8).put("read", 2);
@@ -214,6 +222,7 @@ final class DriveTest {
     server.fail = 0;
     server.wrongHost = true;
     refused(() -> api.upload("test", new ByteArrayInputStream(new byte[3]), 3, "unused"));
+    server.wrongHost = false;
     check(reads == server.pageReads, "unexpected side effect");
     check(!Sync.exportIndex(a).toString().contains("example.invalid"), "account in catalog");
     log.append(" drive-interruption+retry+account+http-errors");
@@ -231,7 +240,29 @@ final class DriveTest {
         DriveSync.enabled(a)
             && "test@example.invalid".equals(DriveSync.request(a, false).getAccount().name),
         "bound account");
+    byte[] font = new byte[] {1, 2, 3, 4};
+    api.upload(
+        "font-test.woff2", new ByteArrayInputStream(font), font.length, DriveSync.hash(font));
+    String fontId =
+        server.files.keySet().stream()
+            .filter(k -> server.files.get(k).optString("name").equals("font-test.woff2"))
+            .findFirst()
+            .get();
+    server.bytes.put(fontId, new byte[] {4, 3, 2, 1});
+    File localFont = new File(a.dir, "fonts/test.woff2");
+    refused(() -> DriveSync.exchange(a, api));
+    check(!localFont.exists() && snapshot.equals(a.rows.toString()), "corrupt font committed");
+    server.bytes.put(fontId, font);
+    DriveSync.exchange(a, api);
+    check(
+        Library.digest(new FileInputStream(localFont)).equals(DriveSync.hash(font)), "font retry");
+    log.append(" drive-stats+font-integrity");
     Sync.disconnect(a);
+    check(
+        a.state().getInt("driveDevices") == 0
+            && a.state().getInt("driveSent") == 0
+            && a.state().getInt("driveReceived") == 0,
+        "stale counters");
     check(
         !a.prefs.contains("driveEmail") && !a.prefs.contains("driveOwner") && !DriveSync.enabled(a),
         "disconnect");

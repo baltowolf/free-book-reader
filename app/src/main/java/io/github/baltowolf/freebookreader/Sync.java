@@ -51,6 +51,9 @@ public class Sync extends JobService {
     l.prefs
         .edit()
         .remove("cloud")
+        .remove("driveReceived")
+        .remove("driveSent")
+        .remove("driveDevices")
         .remove("driveOwner")
         .remove("driveEmail")
         .remove("last")
@@ -88,6 +91,7 @@ public class Sync extends JobService {
             retry = p.getJobId() == PUSH && !DriveSync.LOGIN.equals(e.getMessage());
           }
           jobFinished(p, retry);
+          ((ReaderApp) getApplication()).notifySync();
         });
     return true;
   }
@@ -160,6 +164,10 @@ public class Sync extends JobService {
 
   interface Payload {
     InputStream open(String id) throws Exception;
+
+    default String checksum() {
+      return null;
+    }
   }
 
   // Catalog changes become visible together, only after every required payload passed verification.
@@ -223,6 +231,9 @@ public class Sync extends JobService {
           Library.copy(fonts.get(name).open(name), out);
         }
         if (tmp.length() == 0) throw new IOException("Пустой шрифт");
+        String expected = fonts.get(name).checksum();
+        if (expected != null && !expected.equals(Library.digest(new FileInputStream(tmp))))
+          throw new IOException("Повреждён шрифт Google Диска");
       }
       for (Map.Entry<File, File> move : pending.entrySet()) {
         if (move.getValue().exists() || !move.getKey().renameTo(move.getValue()))

@@ -175,6 +175,23 @@ public class Main extends Activity {
   }
 
   @Override
+  protected void onStart() {
+    super.onStart();
+    ((ReaderApp) getApplication()).visible.add(this);
+  }
+
+  @Override
+  protected void onStop() {
+    ((ReaderApp) getApplication()).visible.remove(this);
+    super.onStop();
+  }
+
+  void syncCompleted() {
+    if (ready && lib != null && picker == 0)
+      job(() -> js("background(" + JSONObject.quote(lib.state().toString()) + ")"));
+  }
+
+  @Override
   protected void onResume() {
     super.onResume();
     if (lib == null) return;
@@ -283,7 +300,17 @@ public class Main extends Activity {
             default -> msg + " Код " + code;
           };
     }
-    message(msg);
+    String reason = msg;
+    if (error instanceof ApiException ex
+        && (ex.getStatusCode() == 16 || ex.getStatusCode() == 12501)) message(reason);
+    else
+      job(
+          () -> {
+            lib = Library.of(this);
+            lib.prefs.edit().putString("error", reason).apply();
+            publish("");
+            message(reason);
+          });
   }
 
   private void driveAuthorization(AuthorizationResult result) {
@@ -306,10 +333,23 @@ public class Main extends Activity {
       job(
           () -> {
             lib = Library.of(this);
-            lib.scan();
-            DriveSync.run(lib, grant);
-            Sync.schedule(this);
-            publish("");
+            try {
+              lib.scan();
+              DriveSync.run(lib, grant);
+              Sync.schedule(this);
+            } catch (Exception failure) {
+              lib.prefs
+                  .edit()
+                  .putString(
+                      "error",
+                      failure.getMessage() == null
+                          ? "Ошибка подключения к Google Диску"
+                          : failure.getMessage())
+                  .apply();
+              throw failure;
+            } finally {
+              publish("");
+            }
             message("Синхронизация с Google Диском включена");
           });
     } catch (Exception e) {

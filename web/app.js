@@ -610,7 +610,7 @@ function more() {
               : state.treeSync
                 ? 'Общая папка'
                 : 'Общий ZIP')
-        : 'Google Диск, общая папка или ZIP',
+        : state.error || 'Google Диск, общая папка или ZIP',
     ) +
     row(
       'Upload',
@@ -646,7 +646,7 @@ function more() {
           .join('') || '<p>Нет скрытых книг</p>',
       ),
     ) +
-    '<h3>Free Book Reader · 0.3.0</h3>' +
+    '<h3>Free Book Reader · 0.4.0</h3>' +
     row('HandHeart', 'Поддержать проект', () =>
       sheet(
         'Поддержать проект',
@@ -679,6 +679,9 @@ function cloud() {
           '</h3>' +
           (state.driveEmail ? '<p>' + esc(state.driveEmail) + '</p>' : '') +
           (state.error ? '<p>' + esc(state.error) + '</p>' : '') +
+          (state.drive && state.driveDevices
+            ? `<p>Каталогов устройств · ${state.driveDevices}<br>Получено книг · ${state.driveReceived}　 Отправлено · ${state.driveSent}</p>`
+            : '') +
           row(
             'RefreshCw',
             'Синхронизировать сейчас',
@@ -704,7 +707,8 @@ function cloud() {
               () => send('disconnect'),
             ),
           )
-      : '<p>Подключите один способ на всех устройствах. Передаются книги, включая скрытые, шрифты, настройки и записи. Используйте личное хранилище.</p>' +
+      : (state.error ? '<p>' + esc(state.error) + '</p>' : '') +
+          '<p>Подключите один способ на всех устройствах. Передаются книги, включая скрытые, шрифты, настройки и записи. Используйте личное хранилище.</p>' +
           row(
             'Cloud',
             'Google Диск',
@@ -794,8 +798,11 @@ window.reader = {
     state.rows[id].hasCover = true
     if (!active() && !tab && !searching) libraryList()
   },
-  receive(json, id) {
-    busy(false)
+  background(json) {
+    this.receive(json, '', true)
+  },
+  receive(json, id, background = false) {
+    if (!background) busy(false)
     const next = JSON.parse(json)
     if (next.rows.settings) next.rows.settings = { ...defaults, ...next.rows.settings }
     Object.assign(state, next)
@@ -805,7 +812,19 @@ window.reader = {
       readerRefresh()
       return
     }
+    if (background && document.activeElement?.matches('#home input, #home textarea')) {
+      document.activeElement.addEventListener(
+        'blur',
+        () => {
+          if (!active()) render()
+        },
+        { once: true },
+      )
+      return
+    }
+    const syncOpen = $('.sheet h2')?.textContent === 'Синхронизация'
     render()
+    if (syncOpen) cloud()
     if (id && state.rows[id] && (!kids || kids.includes(id))) read(state.rows[id])
     else metadata()
   },

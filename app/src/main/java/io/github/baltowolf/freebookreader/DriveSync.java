@@ -111,6 +111,10 @@ final class DriveSync {
     JSONObject incoming = new JSONObject();
     Map<String, String> books = new HashMap<>();
     Map<String, Sync.Payload> fonts = new HashMap<>();
+    Set<String> devices = new HashSet<>();
+    devices.add(prefix);
+    int[] received = {0};
+    int sent = 0;
     Map<String, String> own = new LinkedHashMap<>();
     for (JSONObject file : drive.list()) {
       String name = file.getString("name"), id = file.getString("id");
@@ -123,11 +127,22 @@ final class DriveSync {
           String key = it.next();
           incoming.put(key, Revisions.merge(incoming.optJSONObject(key), index.getJSONObject(key)));
         }
+        devices.add(name.substring(0, prefix.length()));
         if (name.startsWith(prefix)) own.put(id, name);
       } else if (name.matches("[a-f0-9]{64}\\.bin") && name.equals(digest + ".bin")) {
         books.put(digest, id);
       } else if (name.startsWith("font-") && digest.matches(Sync.BOOK)) {
-        fonts.put(name.substring(5), k -> drive.download(id));
+        fonts.put(
+            name.substring(5),
+            new Sync.Payload() {
+              public InputStream open(String k) throws Exception {
+                return drive.download(id);
+              }
+
+              public String checksum() {
+                return digest;
+              }
+            });
       }
     }
     Sync.merge(
@@ -138,7 +153,9 @@ final class DriveSync {
           if (id == null && incoming.getJSONObject(key).optBoolean("packed"))
             throw new IOException(
                 "В Google Диске отсутствует файл книги. Проверьте копию на другом устройстве.");
-          return id == null ? null : drive.download(id);
+          if (id == null) return null;
+          received[0]++;
+          return drive.download(id);
         },
         fonts);
     JSONObject catalog = Sync.exportIndex(l);
@@ -147,8 +164,10 @@ final class DriveSync {
       if (!key.matches(Sync.BOOK)) continue;
       JSONObject row = catalog.getJSONObject(key);
       boolean local = l.rows.getJSONObject(key).getJSONArray("sources").length() > 0;
-      if (!books.containsKey(key) && local)
+      if (!books.containsKey(key) && local) {
         drive.upload(key + ".bin", l.book(key), row.optLong("size", -1), key);
+        sent++;
+      }
       row.put("packed", local || books.containsKey(key));
     }
     for (File font : Sync.fonts(l)) {
@@ -168,6 +187,9 @@ final class DriveSync {
       if (!old.getValue().equals(next)) drive.removeIndex(old.getKey());
     l.prefs
         .edit()
+        .putInt("driveReceived", received[0])
+        .putInt("driveSent", sent)
+        .putInt("driveDevices", devices.size())
         .putString("driveOwner", owner)
         .putString("driveEmail", user.optString("emailAddress", ""))
         .putString("cloud", TARGET)

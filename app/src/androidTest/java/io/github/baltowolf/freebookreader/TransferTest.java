@@ -88,7 +88,17 @@ final class TransferTest {
           "field-level conflict");
       check(l.rows.has("mark-123"), "annotation");
     }
-    log.append(" zip-merge+fonts");
+    JSONObject mark = clone(a.rows.getJSONObject("mark-123"));
+    JSONObject removed = clone(mark).put("deleted", true);
+    check(
+        Revisions.merge(mark, removed).optBoolean("deleted")
+            && Revisions.merge(removed, mark).optBoolean("deleted"),
+        "equal-time deletion");
+    JSONObject edit = clone(mark).put("quote", "Other text");
+    check(
+        Revisions.merge(mark, edit).toString().equals(Revisions.merge(edit, mark).toString()),
+        "equal-time edits");
+    log.append(" zip-merge+fonts+clock-ties");
     File bad = new File(root, "invalid.zip");
     String fake = String.join("", Collections.nCopies(64, "a"));
     JSONObject wrong =
