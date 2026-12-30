@@ -231,9 +231,9 @@ export const defaults = {
   collections: [],
 }
 export const pref = () => (state.rows.settings ??= JSON.parse(JSON.stringify(defaults)))
-export function save(r) {
+export function save(r, fields) {
   state.rows[r.id] = r
-  send('save', r)
+  send('save', fields ? { ...r, fields } : r)
 }
 export const marks = () =>
   Object.values(state.rows)
@@ -281,5 +281,5 @@ export function editMark(item, done) {
   )
 }
 export function markCard(m, go, done) {
-  return `<article class="entry" style="border-color:${colors[m.color] || colors[0]}"><div ${act(() => go(m))}><small>${esc(m.type)} · ${esc(state.rows[m.book]?.title)}</small><b>${esc(m.quote || m.type)}</b>${esc(m.comment)}</div>${round('Pencil', 'Изменить', () => editMark(m, done))}</article>`
+  return `<article class="entry" style="border-color:${colors[m.color] || colors[0]}"><div ${act(() => go(m))}><small>${esc(m.type)} · ${esc(state.rows[m.book]?.title)}</small><b>${esc(m.quote || (m.type === 'Закладка' ? 'Страница ' + (m.page + 1) : m.type))}</b>${esc(m.comment)}</div>${round('Pencil', 'Изменить', () => editMark(m, done))}</article>`
 }

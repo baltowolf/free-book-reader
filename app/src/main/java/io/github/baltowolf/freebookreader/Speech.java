@@ -2,7 +2,9 @@ package io.github.baltowolf.freebookreader;
 
 import android.app.*;
 import android.content.*;
-import android.media.AudioAttributes;
+import android.media.*;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
 import android.os.*;
 import android.speech.tts.*;
 import android.widget.Toast;
@@ -17,6 +19,49 @@ public class Speech extends Service {
   private boolean paused, loaded;
   private PowerManager.WakeLock wake;
   private Intent options;
+  private MediaSession media;
+  private AudioManager manager;
+  private AudioFocusRequest focus;
+  private boolean resumeOnGain;
+  private final BroadcastReceiver unplug =
+      new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context c, Intent i) {
+          pause(false);
+        }
+      };
+
+  private void pause(boolean temporary) {
+    if (options == null || paused) return;
+    paused = true;
+    resumeOnGain = temporary;
+    token = null;
+    engine.stop();
+    show();
+    if (wake.isHeld()) wake.release();
+    if (!temporary) manager.abandonAudioFocusRequest(focus);
+  }
+
+  private void resume() {
+    if (!paused || options == null) return;
+    if (manager.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return;
+    resumeOnGain = false;
+    paused = false;
+    if (!wake.isHeld()) wake.acquire(6 * 3600000L);
+    if (loaded) next();
+    show();
+  }
+
+  private void skip(int direction) {
+    if (text == null || text.isEmpty()) return;
+    if (direction > 0) start = Math.max(end, Math.min(text.length(), start + 1));
+    else start = Math.max(0, text.lastIndexOf(". ", Math.max(0, start - 4)) + 1);
+    if (start > 0 && text.charAt(start - 1) == '.' && start < text.length()) start++;
+    end = start;
+    token = null;
+    engine.stop();
+    if (!paused && loaded) next();
+  }
 
   @Override
   public IBinder onBind(Intent i) {
@@ -32,6 +77,56 @@ public class Speech extends Service {
         getSystemService(PowerManager.class)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "reader:speech");
     wake.acquire(6 * 3600000L);
+    manager = getSystemService(AudioManager.class);
+    focus =
+        new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(
+                new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build())
+            .setWillPauseWhenDucked(true)
+            .setOnAudioFocusChangeListener(
+                change -> {
+                  if (change == AudioManager.AUDIOFOCUS_GAIN) {
+                    if (resumeOnGain) resume();
+                  } else pause(change != AudioManager.AUDIOFOCUS_LOSS);
+                })
+            .build();
+    media = new MediaSession(this, "Free Book Reader");
+    media.setCallback(
+        new MediaSession.Callback() {
+          @Override
+          public void onPause() {
+            pause(false);
+          }
+
+          @Override
+          public void onPlay() {
+            resume();
+          }
+
+          @Override
+          public void onStop() {
+            stopSelf();
+          }
+
+          @Override
+          public void onSkipToNext() {
+            skip(1);
+          }
+
+          @Override
+          public void onSkipToPrevious() {
+            skip(-1);
+          }
+        });
+    media.setActive(true);
+    androidx.core.content.ContextCompat.registerReceiver(
+        this,
+        unplug,
+        new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+        androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED);
     engine =
         new TextToSpeech(
             this,
@@ -83,6 +178,22 @@ public class Speech extends Service {
   }
 
   void show() {
+    media.setMetadata(
+        new MediaMetadata.Builder().putString(MediaMetadata.METADATA_KEY_TITLE, title).build());
+    media.setPlaybackState(
+        new PlaybackState.Builder()
+            .setActions(
+                PlaybackState.ACTION_PAUSE
+                    | PlaybackState.ACTION_PLAY
+                    | PlaybackState.ACTION_PLAY_PAUSE
+                    | PlaybackState.ACTION_STOP
+                    | PlaybackState.ACTION_SKIP_TO_NEXT
+                    | PlaybackState.ACTION_SKIP_TO_PREVIOUS)
+            .setState(
+                paused ? PlaybackState.STATE_PAUSED : PlaybackState.STATE_PLAYING,
+                PlaybackState.PLAYBACK_POSITION_UNKNOWN,
+                paused ? 0 : 1)
+            .build());
     startForeground(
         23,
         new Notification.Builder(this, "listen")
@@ -95,7 +206,17 @@ public class Speech extends Service {
                         null, paused ? "Продолжить" : "Пауза", button("toggle"))
                     .build())
             .addAction(new Notification.Action.Builder(null, "Завершить", button("stop")).build())
-            .setStyle(new Notification.MediaStyle().setShowActionsInCompactView(0, 1))
+            .setContentIntent(
+                PendingIntent.getActivity(
+                    this,
+                    0,
+                    new Intent(this, Main.class)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                    PendingIntent.FLAG_IMMUTABLE))
+            .setStyle(
+                new Notification.MediaStyle()
+                    .setMediaSession(media.getSessionToken())
+                    .setShowActionsInCompactView(0, 1))
             .build());
   }
 
@@ -103,20 +224,25 @@ public class Speech extends Service {
   public int onStartCommand(Intent i, int flags, int id) {
     if ("stop".equals(i.getAction())) stopSelf();
     else if ("toggle".equals(i.getAction())) {
-      paused = !paused;
-      if (paused) {
-        token = null;
-        engine.stop();
-      } else next();
-      show();
+      if (paused) resume();
+      else pause(false);
     } else {
       options = i;
       text = content;
       content = null;
       title = i.getStringExtra("title");
       paused = false;
+      token = null;
+      engine.stop();
+      resumeOnGain = false;
       start = 0;
+      end = 0;
+      if (!wake.isHeld()) wake.acquire(6 * 3600000L);
       show();
+      if (manager.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+        pause(false);
+        return START_NOT_STICKY;
+      }
       h.removeCallbacksAndMessages(null);
       int timer = i.getIntExtra("timer", 0);
       if (timer > 0) h.postDelayed(this::stopSelf, timer * 60000L);
@@ -149,6 +275,7 @@ public class Speech extends Service {
   }
 
   void next() {
+    if (paused) return;
     if (text == null || start >= text.length()) {
       stopSelf();
       return;
@@ -172,6 +299,10 @@ public class Speech extends Service {
       engine.stop();
       engine.shutdown();
     }
+    media.setActive(false);
+    media.release();
+    manager.abandonAudioFocusRequest(focus);
+    unregisterReceiver(unplug);
     if (wake.isHeld()) wake.release();
     super.onDestroy();
   }

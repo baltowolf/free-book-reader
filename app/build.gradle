@@ -8,8 +8,8 @@ android {
         minSdk 26
         targetSdk 36
         testInstrumentationRunner 'io.github.baltowolf.freebookreader.DeviceTest'
-        versionCode 1
-        versionName '0.1.0'
+        versionCode 2
+        versionName '0.2.0'
         buildConfigField 'String', 'DONATE', groovy.json.JsonOutput.toJson(providers.gradleProperty('donateUrl').getOrElse(''))
     }
     buildTypes.debug.applicationIdSuffix '.debug'

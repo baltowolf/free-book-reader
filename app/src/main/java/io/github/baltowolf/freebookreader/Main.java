@@ -1,7 +1,6 @@
 package io.github.baltowolf.freebookreader;
 
 import android.app.*;
-import android.app.job.JobScheduler;
 import android.content.*;
 import android.content.pm.ActivityInfo;
 import android.graphics.Color;
@@ -20,7 +19,7 @@ import org.json.*;
 public class Main extends Activity {
   private static final String HOME = "https://reader.invalid/";
   private WebView web;
-  private Library lib;
+  private volatile Library lib;
   private boolean ready;
   private int picker;
   private long refreshed;
@@ -31,12 +30,28 @@ public class Main extends Activity {
       EXPORT = 13,
       RESTORE = 14,
       CLOUD = 15,
-      JOIN = 16;
+      JOIN = 16,
+      TREE = 17;
+  private boolean storageRequested;
+
+  private void updateStorage() {
+    boolean enable = Storage.allowed(this);
+    storageRequested = false;
+    lib.prefs.edit().putBoolean("allFiles", enable).apply();
+    if (!enable) message("Поиск по устройству выключен. Можно подключать отдельные папки.");
+    refresh(true);
+  }
+
+  @Override
+  public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+    super.onRequestPermissionsResult(code, permissions, results);
+    if (code == 91) updateStorage();
+  }
 
   @Override
   public void onCreate(Bundle b) {
     super.onCreate(b);
-    lib = Library.of(this);
+    Library.queue.execute(() -> lib = Library.of(this));
     frame = new FrameLayout(this);
     web = new WebView(this);
     frame.addView(web);
@@ -88,7 +103,12 @@ public class Main extends Activity {
                 if (path.contains("..")) throw new IOException();
                 InputStream in;
                 String type = "application/octet-stream";
-                if (path.matches("book/[a-f0-9]{64}")) in = lib.book(path.substring(5));
+                if (path.matches("cover/[a-f0-9]{64}")) {
+                  in =
+                      new FileInputStream(
+                          new File(getFilesDir(), "covers/" + path.substring(6) + ".jpg"));
+                  type = "image/jpeg";
+                } else if (path.matches("book/[a-f0-9]{64}")) in = lib.book(path.substring(5));
                 else if (path.startsWith("font/")) {
                   in =
                       new FileInputStream(
@@ -142,7 +162,9 @@ public class Main extends Activity {
   @Override
   protected void onResume() {
     super.onResume();
-    if (ready && picker == 0) refresh(false);
+    if (lib == null) return;
+    if (storageRequested && Build.VERSION.SDK_INT >= 30) updateStorage();
+    else if (ready && picker == 0) refresh(false);
   }
 
   @Override
@@ -199,16 +221,19 @@ public class Main extends Activity {
     ready = true;
     job(
         () -> {
+          lib = Library.of(this);
           Intent i = getIntent();
           String id = "";
           if (this instanceof Window) id = i.getStringExtra("book");
-          else if (Intent.ACTION_VIEW.equals(i.getAction()) && i.getData() != null) {
+          else if ("[]".equals(lib.prefs.getString("kids", "[]"))
+              && Intent.ACTION_VIEW.equals(i.getAction())
+              && i.getData() != null) {
             publish("");
             id = lib.single(i.getData(), true);
             lib.save();
           }
           publish(id);
-          if (!lib.roots().isEmpty()) refresh(true);
+          if (!lib.roots().isEmpty() || lib.prefs.getBoolean("allFiles", false)) refresh(true);
           if (lib.prefs.contains("cloud")) Sync.schedule(this);
         });
   }
@@ -224,10 +249,10 @@ public class Main extends Activity {
     boolean create = kind == EXPORT || kind == CLOUD;
     Intent i =
         new Intent(
-            kind == FOLDER
+            (kind == FOLDER || kind == TREE)
                 ? Intent.ACTION_OPEN_DOCUMENT_TREE
                 : create ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT);
-    if (kind != FOLDER)
+    if (kind != FOLDER && kind != TREE)
       i.addCategory(Intent.CATEGORY_OPENABLE).setType(create ? "application/zip" : "*/*");
     if (create) i.putExtra(Intent.EXTRA_TITLE, "FreeBookReader.zip");
     if (kind == BOOK) i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
@@ -253,7 +278,7 @@ public class Main extends Activity {
               data.getFlags()
                   & (Intent.FLAG_GRANT_READ_URI_PERMISSION
                       | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-          if (kind == FOLDER || kind == CLOUD || kind == JOIN) persist(u, flags);
+          if (kind == FOLDER || kind == CLOUD || kind == JOIN || kind == TREE) persist(u, flags);
           switch (kind) {
             case BOOK:
               if (data.getClipData() != null) {
@@ -290,6 +315,19 @@ public class Main extends Activity {
               }
               message("Шрифт добавлен");
               break;
+            case TREE:
+              if ((flags & 3) != 3) throw new IOException("Нужны права на чтение и запись");
+              FolderSync.run(lib, u);
+              lib.prefs
+                  .edit()
+                  .putString("cloud", u.toString())
+                  .putBoolean("treeSync", true)
+                  .putLong("last", System.currentTimeMillis())
+                  .remove("error")
+                  .apply();
+              Sync.schedule(this);
+              message("Синхронизация папки включена");
+              break;
             case EXPORT:
             case RESTORE:
             case CLOUD:
@@ -302,6 +340,7 @@ public class Main extends Activity {
                 lib.prefs
                     .edit()
                     .putString("cloud", u.toString())
+                    .remove("treeSync")
                     .putLong("last", System.currentTimeMillis())
                     .remove("error")
                     .apply();
@@ -310,6 +349,7 @@ public class Main extends Activity {
               message("Архив обработан");
               break;
           }
+          if (kind == BOOK || kind == FOLDER || kind == FONT) Sync.changed(lib);
           publish(open);
         });
   }
@@ -322,6 +362,30 @@ public class Main extends Activity {
         switch (op) {
           case "load":
             runOnUiThread(Main.this::begin);
+            break;
+          case "cover":
+            job(
+                () -> {
+                  String id = a.getString("id");
+                  if (!id.matches("[0-9a-f]{64}")) return;
+                  File dir = new File(lib.dir, "covers");
+                  dir.mkdirs();
+                  byte[] jpeg =
+                      android.util.Base64.decode(a.getString("data"), android.util.Base64.DEFAULT);
+                  if (jpeg.length > 300000 || jpeg.length < 8) return;
+                  try (OutputStream out = new FileOutputStream(new File(dir, id + ".jpg"))) {
+                    out.write(jpeg);
+                  }
+                  JSONObject row = lib.rows.optJSONObject(id);
+                  if (row != null) {
+                    row.put("hasCover", true);
+                    lib.db.put(id, row);
+                  }
+                  js("cover(" + JSONObject.quote(id) + ")");
+                });
+            break;
+          case "kids":
+            lib.prefs.edit().putString("kids", a.getJSONArray("ids").toString()).apply();
             break;
           case "save":
             job(() -> lib.update(a));
@@ -347,7 +411,7 @@ public class Main extends Activity {
           case "sync":
             job(
                 () -> {
-                  Sync.sync(lib, Uri.parse(lib.prefs.getString("cloud", "")), true, true);
+                  Sync.run(lib);
                   publish("");
                   message("Данные обновлены");
                 });
@@ -355,8 +419,7 @@ public class Main extends Activity {
           case "disconnect":
             job(
                 () -> {
-                  getSystemService(JobScheduler.class).cancel(71);
-                  lib.prefs.edit().remove("cloud").remove("last").remove("error").apply();
+                  Sync.disconnect(lib);
                   publish("");
                 });
             break;
@@ -379,6 +442,16 @@ public class Main extends Activity {
   void ui(String op, JSONObject a) throws Exception {
     String text = a.optString("text");
     switch (op) {
+      case "storage":
+        if (lib.allFiles()) {
+          lib.prefs.edit().putBoolean("allFiles", false).apply();
+          refresh(true);
+        } else if (Storage.allowed(this)) updateStorage();
+        else {
+          storageRequested = true;
+          Storage.request(this);
+        }
+        break;
       case "pick":
         pick(a.getInt("kind"));
         break;
@@ -386,6 +459,7 @@ public class Main extends Activity {
         finish();
         break;
       case "window":
+        if (!"[]".equals(lib.prefs.getString("kids", "[]"))) return;
         startActivity(
             new Intent(this, Window.class)
                 .putExtra("book", a.getString("id"))
@@ -431,7 +505,30 @@ public class Main extends Activity {
                 "Перевод и словари"));
         break;
       case "share":
-        Uri u = lib.node(a.getString("uri")).getUri();
+        Uri u =
+            a.has("staged")
+                ? Uri.fromFile(
+                    new File(getCacheDir(), "share/" + Library.safeName(a.getString("staged"))))
+                : lib.node(a.getString("uri")).getUri();
+        if ("file".equals(u.getScheme())
+            && !a.has("staged")
+            && !new File(u.getPath())
+                .getCanonicalPath()
+                .startsWith(lib.books.getCanonicalPath() + "/")) {
+          final Uri source = u;
+          job(
+              () -> {
+                File folder = new File(getCacheDir(), "share");
+                folder.mkdirs();
+                File dest = new File(folder, Library.safeName(source.getLastPathSegment()));
+                try (OutputStream out = new FileOutputStream(dest)) {
+                  Library.copy(lib.input(source.toString()), out);
+                }
+                new Bridge()
+                    .post("share", new JSONObject().put("staged", dest.getName()).toString());
+              });
+          return;
+        }
         if ("file".equals(u.getScheme()))
           u = FileProvider.getUriForFile(this, getPackageName() + ".files", new File(u.getPath()));
         startActivity(

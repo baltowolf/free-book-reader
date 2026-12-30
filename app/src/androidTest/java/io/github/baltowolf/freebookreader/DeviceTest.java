@@ -154,8 +154,10 @@ public class DeviceTest extends Instrumentation {
     try {
       Context c = getTargetContext();
       if (!c.getPackageName().endsWith(".debug")) throw new AssertionError("Debug build only");
+      TransferTest.run(c, result);
       lib = Library.of(c);
-      lib.prefs.edit().remove("roots").remove("folders").apply();
+      Sync.disconnect(lib);
+      lib.prefs.edit().remove("roots").remove("folders").remove("kids").remove("allFiles").apply();
       lib.rows = new JSONObject();
       lib.rebuildOwners();
       lib.index(DocumentFile.fromFile(new File(lib.books, "Часы прилива.md")), "На устройстве");
@@ -181,6 +183,29 @@ public class DeviceTest extends Instrumentation {
         if (Arrays.asList("pdf", "djvu", "cbz", "cbr").contains(ext))
           until("q('#paper canvas')?.width>0");
         else until("q('#paper').innerText.trim().length>0 && !window.unsanitized");
+        if (ext.equals("pdf") || ext.equals("djvu")) {
+          until("q('.text-overlay span')");
+          String term = ext.equals("pdf") ? "PDF" : "DjVu";
+          js(
+              "q('[aria-label=Найти]').click();q('#f-query').value='"
+                  + term
+                  + "';q('.sheet .primary').click()");
+          until("q('#found button')");
+          js("q('#found button').click()");
+          until("q('.hit')&&q('.facsimile canvas')&&CSS.highlights.get('focus')?.size");
+          js(
+              "q('.hit [aria-label=Закрыть]').click();(()=>{const s=getSelection(),r=new"
+                  + " Range(),n=q('.text-overlay"
+                  + " span').firstChild;r.selectNodeContents(n);s.removeAllRanges();s.addRange(r)})()");
+          until("!q('#selection').hidden");
+          js("q('[aria-label=Цитата]').click();q('.sheet .primary').click()");
+          until("CSS.highlights.get('c0').size>0");
+          js("window.reader.back()");
+          until(choose);
+          js(choose + ".click()");
+          until("q('.text-overlay span')&&CSS.highlights.get('c0')?.size>0");
+          result.append(" layer-search+annotation");
+        }
         result.append(" ").append(ext);
         js("window.reader.back()");
         until("q('#reading').hidden");
@@ -196,6 +221,14 @@ public class DeviceTest extends Instrumentation {
       js("window.reader.back();window.reader.back();q('.hero').click()");
       until("q('#number')?.innerText.startsWith('2 /')");
       result.append(" pagination+previews+resume");
+      js(
+          "(()=>{const v=q('#viewport'),x=v.getBoundingClientRect().left+6;const touch=y=>new"
+              + " Touch({identifier:1,target:v,clientX:x,clientY:y});v.dispatchEvent(new"
+              + " TouchEvent('touchstart',{touches:[touch(200)]}));v.dispatchEvent(new"
+              + " TouchEvent('touchmove',{touches:[touch(140)],cancelable:true}));v.dispatchEvent(new"
+              + " TouchEvent('touchend',{changedTouches:[touch(140)]}))})()");
+      until("q('#toast').innerText.includes('Яркость')");
+      result.append(" brightness");
       js(
           "q('button[aria-label=Найти]').click();q('#f-query').value='бухт';q('.sheet"
               + " .primary').click()");
@@ -230,6 +263,57 @@ public class DeviceTest extends Instrumentation {
       runOnMainSync(() -> activity.setRequestedOrientation(1));
       until("innerHeight>innerWidth");
       result.append(" rotation");
+      Thread.sleep(500);
+      js("window.reader.back();q('[aria-label=\\\"Вид и сортировка\\\"]').click()");
+      for (int view = 0; view < 4; view++) {
+        js("document.querySelectorAll('.views button')[" + view + "].click()");
+        until("q('#list').classList.contains('view" + view + "')");
+      }
+      js(
+          "window.reader.back();q('[aria-label=Поиск]').click();q('#query').value='прилива';q('#query').dispatchEvent(new"
+              + " Event('input'))");
+      until("document.querySelectorAll('.book').length===1");
+      js("q('.card .round').click();q('.sheet .flex button[aria-label=Избранное]').click()");
+      until("q('.sheet .flex button[aria-label=Избранное]').classList.contains('accent')");
+      js(
+          "window.tap=t=>Array.from(document.querySelectorAll('.sheet"
+              + " button')).find(e=>e.innerText.startsWith(t)).click();tap('Коллекции');q('#f-new').value='Family';q('.sheet"
+              + " .primary').click()");
+      js("q('nav [aria-label=Полки]').click();q('.page .row').click()");
+      until("q('.sheet').innerText.includes('Family')");
+      js("tap('Family')");
+      until("q('#list .book').innerText.includes('Часы')");
+      result.append(" views+filters+collections");
+      js("q('#list .book').click()");
+      until("q('#number')?.innerText.includes('/')");
+      js(
+          "(()=>{const sel=getSelection(),rg=new Range();rg.selectNodeContents(q('#paper"
+              + " h1'));sel.removeAllRanges();sel.addRange(rg)})()");
+      until("!q('#selection').hidden");
+      js(
+          "q('[aria-label=Словарь]').click();q('#comment').value='dictionary test';q('.sheet"
+              + " .primary').click();window.reader.back();q('nav"
+              + " [aria-label=Записи]').click();q('[aria-label=Словарь]').click()");
+      until("q('#entries').innerText.includes('dictionary test')");
+      js(
+          "q('#records-query').value='DICTIONARY';q('#records-query').dispatchEvent(new"
+              + " Event('input'))");
+      until("document.querySelectorAll('#entries .entry').length===1");
+      js(
+          "q('.entry button').click();q('#comment').value='edited word';q('.sheet"
+              + " .primary').click()");
+      until("q('#entries').innerText.includes('edited word')");
+      result.append(" dictionary+edit");
+      js(
+          "q('nav"
+              + " [aria-label=Полки]').click();Array.from(document.querySelectorAll('.row')).find(e=>e.innerText.startsWith('Детская"
+              + " полка')).click();tap('Family')");
+      until("!q('nav')&&document.querySelectorAll('.book').length===1");
+      js(
+          "window.reader.back();q('#f-answer').value=String(parseInt(q('.sheet"
+              + " label').innerText)+17);q('.sheet .primary').click()");
+      until("q('nav')");
+      result.append(" kids");
       out.putString("stream", "\nPASS" + result + "\n");
       finish(Activity.RESULT_OK, out);
     } catch (Throwable e) {

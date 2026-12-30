@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { normalize, filterBooks, matches, rtf, decode, esc } from '../web/core.js'
+import { djvuLoader, normalize, filterBooks, matches, rtf, decode, esc } from '../web/core.js'
 const files = [
   {
     title: 'Ёж',
@@ -46,4 +46,29 @@ test('RTF кириллица, Unicode, служебные группы', () => {
 test('Windows-1251 и экранирование разметки', () => {
   assert.equal(decode(Uint8Array.of(207, 240, 232, 226, 229, 242)), 'Привет')
   assert.equal(esc('<"&>'), '&lt;&quot;&amp;&gt;')
+})
+
+test('DjVu — обложка и читалка ждут одной инициализации WebAssembly', async () => {
+  let finish
+  const pending = new Promise((resolve) => {
+    finish = resolve
+  })
+  let starts = 0
+  const lib = {
+    async default() {
+      if (++starts > 1) return
+      await pending
+      this.WasmDocument = { from_bytes: () => 'ready' }
+    },
+  }
+  const load = djvuLoader(async () => lib)
+  const cover = load()
+  await Promise.resolve()
+  const book = load()
+  assert.equal(cover, book)
+  assert.equal(starts, 1)
+  finish()
+  assert.equal((await book).WasmDocument.from_bytes(), 'ready')
+  assert.equal(await load(), await cover)
+  assert.equal(starts, 1)
 })

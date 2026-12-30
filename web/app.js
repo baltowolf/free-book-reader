@@ -26,7 +26,7 @@ import {
 } from './ui.js'
 import { art } from './art.js'
 import { openBook, backReader, active, readerRefresh, createMark } from './reader.js'
-import { parse } from './formats.js'
+import { parse, thumbnail } from './formats.js'
 
 let tab = 0,
   filter = 'Все',
@@ -73,10 +73,16 @@ function select(g, k) {
   render()
 }
 function cover(b) {
+  if (b.hasCover)
+    return '<div class="cover actual"><img loading="lazy" src="/cover/' + esc(b.id) + '" alt=""></div>'
   const t = b.sample ? 0 : Number.parseInt(b.id.slice(0, 4), 16) % 5
   return `<div class="cover c${t}">${b.sample ? art : `<strong>${esc(b.title.slice(0, 42))}</strong><i></i><small>${esc((b.author || '').slice(0, 28))}</small>`}</div>`
 }
-const read = (b) => openBook(b, render)
+const read = (b) =>
+  openBook(b, () => {
+    render()
+    metadata()
+  })
 function bookCard(b) {
   const go = () => read(b)
   return `<article class="card"><button class="book" ${act(go)}>${cover(b)}<div class="details"><b>${esc(b.title)}</b>
@@ -154,6 +160,19 @@ function sortMenu() {
         .join(''),
   )
 }
+function storage() {
+  const toggle = () => send('storage')
+  if (state.allFiles) {
+    close()
+    toggle()
+    return
+  }
+  confirm(
+    'Поиск по устройству',
+    'Android запросит доступ ко всем файлам. Поиск охватит доступные общие папки, включая загрузки и SD-карты. Если включена синхронизация, найденные документы также попадут в выбранное хранилище. Для выборочного доступа подключите отдельную папку.',
+    toggle,
+  )
+}
 function add() {
   sheet(
     'Пополнить библиотеку',
@@ -163,6 +182,12 @@ function add() {
         'Подключить папку',
         () => pick(11),
         'Автопоиск при открытии приложения, включая вложенные папки',
+      ) +
+      row(
+        'ScanLine',
+        state.allFiles ? 'Отключить поиск по устройству' : 'Найти книги на устройстве',
+        storage,
+        'Общие папки, загрузки и SD-карты',
       ) +
       row('RefreshCw', 'Проверить папки', () => {
         close()
@@ -224,7 +249,7 @@ function collection(b) {
           ]
           p.collections = [...new Set([...p.collections, ...b.collections])]
           save(p)
-          save(b)
+          save(b, ['collections'])
           close()
           render()
         },
@@ -247,7 +272,7 @@ function edit(b) {
           if (!val('title')) return message('Укажите название')
           for (const k of [...Object.keys(labels), 'description']) b[k] = val(k)
           b.edited = true
-          save(b)
+          save(b, ['title', 'author', 'series', 'lang', 'description', 'edited'])
           render()
           about(b)
         },
@@ -258,7 +283,7 @@ function edit(b) {
 function about(b) {
   const set = (k, v) => {
     b[k] = v
-    save(b)
+    save(b, [k])
     render()
     about(b)
   }
@@ -284,7 +309,7 @@ function about(b) {
         'Скрыть из библиотеки',
         () => {
           b.hidden = true
-          save(b)
+          save(b, ['hidden'])
           close()
           render()
         },
@@ -338,7 +363,7 @@ function manage(d, folder) {
                 ),
               ))
         : '') +
-      (folder && !d.level
+      (folder && !d.level && !d.device
         ? row('X', 'Отключить папку', () => {
             close()
             send('detach', { uri: d.root })
@@ -346,11 +371,67 @@ function manage(d, folder) {
         : ''),
   )
 }
+function editCollection(name) {
+  const p = pref()
+  const change = (next) => {
+    const transform = (list) => [...new Set(list.map((k) => (k === name ? next : k)).filter(Boolean))]
+    for (const b of Object.values(state.rows))
+      if (b.sources && b.collections?.includes(name)) {
+        b.collections = transform(b.collections)
+        save(b, ['collections'])
+      }
+    p.collections = transform([...p.collections, ...(name ? [] : [next])])
+    save(p)
+    close()
+    render()
+    collectionList()
+  }
+  sheet(
+    name ? 'Изменить коллекцию' : 'Новая коллекция',
+    input('collection', 'Название', name) +
+      btn(
+        'Check',
+        'Сохранить',
+        () => {
+          const next = val('collection')
+          if (!next) return message('Введите название')
+          change(next)
+        },
+        'wide primary',
+      ) +
+      (name
+        ? row('Trash2', 'Удалить коллекцию', () =>
+            confirm('Удалить коллекцию?', 'Книги останутся на устройстве.', () => change('')),
+          )
+        : ''),
+  )
+}
+function collectionList() {
+  const tags = [...new Set([...pref().collections, ...books().flatMap((b) => b.collections || [])])]
+  sheet(
+    'Коллекции',
+    btn('Plus', 'Новая коллекция', () => editCollection(''), 'primary wide') +
+      tags
+        .sort()
+        .map((k) => {
+          const ids = books().filter((b) => b.collections?.includes(k))
+          return (
+            '<div class="flex">' +
+            row('Layers', k, () => select('collections', k), 'Книг: ' + ids.length) +
+            round('Pencil', 'Изменить', () => editCollection(k)) +
+            '</div>'
+          )
+        })
+        .join('') +
+      '<p>Состав коллекций меняется в меню каждой книги.</p>',
+  )
+}
 function shelves() {
   return (
     Object.entries(groups)
       .map(([g, title], i) =>
         row(['Layers', 'Users', 'BookMarked', 'Rows3', 'Folders'][i], title, () => {
+          if (g === 'collections') return collectionList()
           if (g === 'folder')
             return sheet(
               title,
@@ -372,13 +453,11 @@ function shelves() {
               groups.set(k, (groups.get(k) || 0) + 1)
           sheet(
             title,
-            (g === 'collections'
-              ? '<p>Чтобы создать коллекцию, выберите «Коллекции» в меню книги.</p>'
-              : '') +
-              ([...groups.keys()]
-                .sort()
-                .map((k) => row('BookOpen', k, () => select(g, k), String(groups.get(k))))
-                .join('') || '<p>Здесь пока пусто</p>'),
+
+            [...groups.keys()]
+              .sort()
+              .map((k) => row('BookOpen', k, () => select(g, k), String(groups.get(k))))
+              .join('') || '<p>Здесь пока пусто</p>',
           )
         }),
       )
@@ -406,7 +485,10 @@ function shelves() {
   )
 }
 function enterKids(ids) {
+  if (!ids.length) return message('На полке нет книг')
   kids = ids
+  state.kids = ids
+  send('kids', { ids })
   navigate(0)
 }
 function leaveKids() {
@@ -420,11 +502,29 @@ function leaveKids() {
         () => {
           if (+val('answer') === n + 17) {
             kids = null
+            state.kids = null
+            send('kids', { ids: [] })
             navigate(0)
           } else message('Попробуйте ещё раз')
         },
         'primary wide',
       ),
+  )
+}
+function entries(search = '') {
+  const needle = normalize(search).trim()
+  const list = marks().filter(
+    (m) =>
+      (notes === 'Все' || m.type === notes) &&
+      normalize([m.quote, m.comment, state.rows[m.book]?.title].join(' ')).includes(needle),
+  )
+  return (
+    list.map((m) => markCard(m, () => openBook(state.rows[m.book], render, m), render)).join('') ||
+    '<div class="empty">' +
+      (needle
+        ? 'Записей не найдено'
+        : 'Выделите фрагмент при чтении, чтобы сохранить цитату или слово.') +
+      '</div>'
   )
 }
 function notebook() {
@@ -443,11 +543,9 @@ function notebook() {
         ),
       )
       .join('')}</div>` +
-    (marks()
-      .filter((m) => notes === 'Все' || m.type === notes)
-      .map((m) => markCard(m, () => openBook(state.rows[m.book], render, m), render))
-      .join('') ||
-      '<div class="empty">Чтобы сохранить цитату или слово, выделите текст во время чтения.</div>')
+    '<input id="records-query" type="search" placeholder="Найти по тексту, заметке или книге"><div id="entries">' +
+    entries() +
+    '</div>'
   )
 }
 function more() {
@@ -471,6 +569,12 @@ function more() {
       () => pick(14),
       'Изменения объединяются по времени записи',
     ) +
+    row(
+      'ScanLine',
+      state.allFiles ? 'Отключить поиск по устройству' : 'Поиск по устройству',
+      storage,
+      state.allFiles ? 'Включён' : 'Только выбранные папки',
+    ) +
     row('Type', 'Мои шрифты', () => pick(12), state.fonts.join(', ') || 'Добавить TTF, OTF, WOFF') +
     row('BookOpen', 'Скрытые книги', () =>
       sheet(
@@ -480,14 +584,14 @@ function more() {
           .map((b) =>
             row('Plus', b.title, () => {
               b.hidden = false
-              save(b)
+              save(b, ['hidden'])
               navigate(0)
             }),
           )
           .join('') || '<p>Нет скрытых книг</p>',
       ),
     ) +
-    '<h3>Free Book Reader · 0.1.0</h3>' +
+    '<h3>Free Book Reader · 0.2.0</h3>' +
     row('HandHeart', 'Поддержать проект', () =>
       sheet(
         'Поддержать проект',
@@ -507,7 +611,7 @@ function more() {
 function cloud() {
   sheet(
     'Синхронизация',
-    '<p>Выберите на Google Диске общий ZIP-файл с правом записи. Первое устройство создаёт архив, остальные подключают его. Android периодически объединяет изменения. Для каждой книги и каждой записи сохраняется более новая версия.</p><p>В архив попадут все доступные книги, включая скрытые, и личные заметки. Храните его в закрытой папке. Не редактируйте архив одновременно на двух устройствах.</p>' +
+    '<p>Подключите одну папку на всех устройствах. Каждый файл будет передан один раз. Для Google Диска можно выбрать общий ZIP через системный проводник. Android должен разрешить запись и повторный доступ.</p><p>Хранилище получит книги, включая скрытые, шрифты, настройки и записи. Используйте закрытую папку вне библиотеки.</p>' +
       (state.cloud
         ? row(
             'RefreshCw',
@@ -517,19 +621,23 @@ function cloud() {
               busy(true)
               send('sync')
             },
-            state.error || new Date(state.last).toLocaleString('ru'),
+            state.error ||
+              (state.treeSync ? 'Папка · ' : 'ZIP · ') + new Date(state.last).toLocaleString('ru'),
           ) +
           row('X', 'Отключить', () => {
             close()
             send('disconnect')
           })
-        : row('Plus', 'Создать общий архив', () => pick(15)) +
-          row('FolderOpen', 'Подключить архив', () => pick(16))),
+        : row('FolderPlus', 'Общая папка', () => pick(17), 'Синхронизация изменённых данных') +
+          row('Plus', 'Создать общий ZIP', () => pick(15), 'Google Диск или другой провайдер') +
+          row('FolderOpen', 'Подключить существующий ZIP', () => pick(16))),
   )
 }
 function render() {
   const home = $('#home')
   home.innerHTML = `<div class="page">${tab ? '<header><h1>' + titles[tab] + '</h1></header>' : ''}${[library, shelves, notebook, more][tab]()}</div>${kids ? '' : `<nav>${titles.map((v, i) => btn(['LibraryBig', 'Layers', 'NotebookPen', 'Settings'][i], v, () => navigate(i), tab === i ? 'selected' : '')).join('')}</nav>`}`
+  if (tab === 2)
+    $('#records-query').oninput = () => ($('#entries').innerHTML = entries($('#records-query').value))
   if (!tab) {
     libraryList()
     if ($('#query'))
@@ -543,29 +651,46 @@ async function metadata() {
   for (const b of books()) {
     if (active() || state.rows[b.id] !== b) break
     if (
-      b.edited ||
-      b.indexed ||
-      !['epub', 'fb2', 'odt', 'docx', 'mobi', 'azw3', 'pdf'].includes(ext(b.name)) ||
-      b.size > 12000000
+      b.inspected === 2 ||
+      !['epub', 'fb2', 'odt', 'docx', 'mobi', 'azw3', 'pdf', 'cbz', 'cbr', 'djvu', 'djv'].includes(
+        ext(b.name),
+      ) ||
+      b.size > 32000000
     )
       continue
     try {
       const r = await fetch('/book/' + b.id)
       if (!r.ok) continue
       const info = await parse(b.name, new Uint8Array(await r.arrayBuffer()))
-      if (!b.edited && state.rows[b.id] === b) {
-        for (const k of ['title', 'author', 'series', 'lang', 'description']) if (info[k]) b[k] = info[k]
-        b.indexed = true
-        save(b)
-        if (!tab && !active() && !searching) libraryList()
+      try {
+        if (state.rows[b.id] !== b) continue
+        if (!b.hasCover) {
+          const data = await thumbnail(info).catch(() => null)
+          if (data) send('cover', { id: b.id, data })
+        }
+        if (!b.edited && !active() && state.rows[b.id] === b) {
+          for (const k of ['title', 'author', 'series', 'lang', 'description'])
+            if (info[k]) b[k] = info[k]
+          b.indexed = true
+          save(b, ['title', 'author', 'lang', 'series', 'description', 'indexed'])
+          if (!tab && !active() && !searching) libraryList()
+        }
+        if (!active() && state.rows[b.id] === b) {
+          b.inspected = 2
+          save(b, ['inspected'])
+        }
+      } finally {
+        info.dispose?.()
       }
-      info.dispose?.()
     } catch (e) {
       console.warn(e)
     }
   }
 }
 window.reader = {
+  child(id) {
+    enterKids([id])
+  },
   message,
   busy,
   back() {
@@ -575,17 +700,24 @@ window.reader = {
     else if (tab || group || searching || filter !== 'Все') navigate(0)
     else send('exit')
   },
+  cover(id) {
+    if (!state.rows[id]) return
+    state.rows[id].hasCover = true
+    if (!active() && !tab && !searching) libraryList()
+  },
   receive(json, id) {
     busy(false)
     const next = JSON.parse(json)
     if (next.rows.settings) next.rows.settings = { ...defaults, ...next.rows.settings }
     Object.assign(state, next)
+    kids = next.kids?.length ? next.kids : null
+    if (kids) tab = 0
     if (active()) {
       readerRefresh()
       return
     }
     render()
-    if (id && state.rows[id]) read(state.rows[id])
+    if (id && state.rows[id] && (!kids || kids.includes(id))) read(state.rows[id])
     else metadata()
   },
 }

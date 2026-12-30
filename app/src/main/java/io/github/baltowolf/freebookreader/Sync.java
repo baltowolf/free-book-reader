@@ -10,120 +10,312 @@ import java.util.zip.*;
 import org.json.*;
 
 public class Sync extends JobService {
+  static final long INTERVAL = 30 * 60 * 1000L;
+  static final int PERIODIC = 71, PUSH = 72;
+  static final String INDEX = "free-reader-v1.json";
+  static final String BOOK = "[0-9a-f]{64}";
+
   static void schedule(Context c) {
     JobScheduler js = c.getSystemService(JobScheduler.class);
-    js.schedule(
-        new JobInfo.Builder(71, new ComponentName(c, Sync.class))
-            .setPeriodic(30 * 60 * 1000L)
-            .build());
+    JobInfo job = js.getPendingJob(PERIODIC);
+    if (job == null || !job.isPersisted())
+      js.schedule(
+          new JobInfo.Builder(PERIODIC, new ComponentName(c, Sync.class))
+              .setPeriodic(INTERVAL)
+              .setPersisted(true)
+              .build());
+  }
+
+  static void changed(Library l) {
+    if (!l.prefs.contains("cloud")) return;
+    JobScheduler js = l.ctx.getSystemService(JobScheduler.class);
+    if (js.getPendingJob(PUSH) == null)
+      js.schedule(
+          new JobInfo.Builder(PUSH, new ComponentName(l.ctx, Sync.class))
+              .setMinimumLatency(60000)
+              .setOverrideDeadline(5 * 60000)
+              .setPersisted(true)
+              .build());
+  }
+
+  static void disconnect(Library l) {
+    JobScheduler js = l.ctx.getSystemService(JobScheduler.class);
+    js.cancel(PERIODIC);
+    js.cancel(PUSH);
+    l.prefs.edit().remove("cloud").remove("last").remove("error").remove("treeSync").apply();
+  }
+
+  static void run(Library l) throws Exception {
+    if (!l.prefs.contains("cloud")) return;
+    try {
+      l.scan();
+      Uri target = Uri.parse(l.prefs.getString("cloud", ""));
+      if (l.prefs.getBoolean("treeSync", false)) FolderSync.run(l, target);
+      else sync(l, target, true, true);
+      l.prefs.edit().putLong("last", System.currentTimeMillis()).remove("error").apply();
+    } catch (Exception e) {
+      l.prefs
+          .edit()
+          .putString("error", e.getMessage() == null ? "Проверьте доступ к облаку" : e.getMessage())
+          .apply();
+      throw e;
+    }
   }
 
   @Override
   public boolean onStartJob(JobParameters p) {
     Library.queue.execute(
         () -> {
-          Library lib = Library.of(this);
+          boolean retry = false;
           try {
-            if (lib.prefs.contains("cloud"))
-              sync(lib, Uri.parse(lib.prefs.getString("cloud", "")), true, true);
+            run(Library.of(this));
           } catch (Exception e) {
-            lib.prefs.edit().putString("error", e.toString()).apply();
+            retry = p.getJobId() == PUSH;
           }
-          jobFinished(p, false);
+          jobFinished(p, retry);
         });
     return true;
   }
 
   @Override
   public boolean onStopJob(JobParameters p) {
-    return false;
+    return p.getJobId() == PUSH;
+  }
+
+  static JSONObject exportIndex(Library l) throws Exception {
+    JSONObject manifest = new JSONObject(l.rows.toString());
+    for (Iterator<String> it = manifest.keys(); it.hasNext(); ) {
+      JSONObject row = manifest.getJSONObject(it.next());
+      row.remove("sources");
+      row.remove("indexed");
+      row.remove("inspected");
+      row.remove("hasCover");
+    }
+    return manifest;
+  }
+
+  static JSONObject parse(InputStream input) throws Exception {
+    try (InputStream in = input;
+        ByteArrayOutputStream data = new ByteArrayOutputStream()) {
+      byte[] buf = new byte[32768];
+      int n;
+      while ((n = in.read(buf)) != -1) {
+        if (data.size() + n > 64 * 1024 * 1024) throw new IOException("Слишком большой каталог");
+        data.write(buf, 0, n);
+      }
+      JSONObject parsed = new JSONObject(data.toString("UTF-8"));
+      for (Iterator<String> it = parsed.keys(); it.hasNext(); ) {
+        String id = it.next();
+        JSONObject row = parsed.getJSONObject(id);
+        if (!id.equals(row.getString("id")) || !id.matches(BOOK + "|settings|mark-[a-zA-Z0-9-]+"))
+          throw new IOException("Неизвестный тип записи");
+        row.remove("sources");
+        row.remove("indexed");
+        row.remove("inspected");
+        row.remove("hasCover");
+        if (id.matches(BOOK)) {
+          if (!Library.accepts(Library.safeName(row.getString("name")))
+              || !(row.get("title") instanceof String))
+            throw new IOException("Некорректное описание книги");
+        } else if (id.startsWith("mark-")) {
+          if (!row.getString("book").matches(BOOK) || !(row.get("type") instanceof String))
+            throw new IOException("Неизвестная запись");
+        }
+        if (row.has("collections")) {
+          JSONArray a = row.getJSONArray("collections");
+          for (int i = 0; i < a.length(); i++)
+            if (!(a.get(i) instanceof String)) throw new IOException("Неверная коллекция");
+        }
+        if (row.has("clocks")) row.getJSONObject("clocks");
+      }
+      return parsed;
+    }
+  }
+
+  interface Payload {
+    InputStream open(String id) throws Exception;
+  }
+
+  // Catalog changes become visible together, only after every required payload passed verification.
+  static void merge(Library l, JSONObject incoming, Payload payload, Map<String, Payload> fonts)
+      throws Exception {
+    JSONObject staged = new JSONObject(l.rows.toString());
+    Map<File, File> pending = new LinkedHashMap<>();
+    List<File> created = new ArrayList<>();
+    boolean committed = false;
+    try {
+      for (Iterator<String> it = incoming.keys(); it.hasNext(); ) {
+        String id = it.next();
+        JSONObject row = Revisions.merge(staged.optJSONObject(id), incoming.getJSONObject(id));
+        if (id.matches(BOOK)) {
+          if (!row.has("sources")) row.put("sources", new JSONArray());
+          boolean missing = true;
+          try (InputStream local = l.book(id)) {
+            missing = false;
+          } catch (Exception ignored) {
+          }
+          if (missing) {
+            String name = Library.safeName(row.getString("name"));
+            File dest = new File(l.books, id + "." + name.substring(name.lastIndexOf('.') + 1));
+            if (!dest.isFile() || !Library.digest(new FileInputStream(dest)).equals(id)) {
+              InputStream in = payload.open(id);
+              if (in == null) {
+                staged.put(id, row);
+                continue;
+              }
+              if (dest.exists()) dest = new File(l.books, UUID.randomUUID() + "-" + dest.getName());
+              File tmp = File.createTempFile("book", ".part", l.dir);
+              pending.put(tmp, dest);
+              try (OutputStream out = new FileOutputStream(tmp)) {
+                Library.copy(in, out);
+              }
+              if (!Library.digest(new FileInputStream(tmp)).equals(id))
+                throw new IOException("Повреждён файл " + name);
+            }
+            row.put(
+                "sources",
+                new JSONArray()
+                    .put(
+                        new JSONObject()
+                            .put("uri", Uri.fromFile(dest).toString())
+                            .put("folder", "Из архива")
+                            .put("name", name)));
+          }
+        }
+        staged.put(id, row);
+      }
+      for (String name : fonts.keySet()) {
+        if (!Library.safeName(name).matches("(?i).+\\.(ttf|otf|woff2?)"))
+          throw new IOException("Неизвестный шрифт");
+        File folder = new File(l.dir, "fonts");
+        folder.mkdirs();
+        File dest = new File(folder, name);
+        if (dest.exists()) continue;
+        File tmp = File.createTempFile("font", ".part", l.dir);
+        pending.put(tmp, dest);
+        try (OutputStream out = new FileOutputStream(tmp)) {
+          Library.copy(fonts.get(name).open(name), out);
+        }
+        if (tmp.length() == 0) throw new IOException("Пустой шрифт");
+      }
+      for (Map.Entry<File, File> move : pending.entrySet()) {
+        if (move.getValue().exists() || !move.getKey().renameTo(move.getValue()))
+          throw new IOException("Не удалось сохранить копию");
+        created.add(move.getValue());
+      }
+      synchronized (l) {
+        JSONObject original = l.rows;
+        try {
+          l.rows = staged;
+          l.rebuildOwners();
+          l.save();
+          committed = true;
+        } catch (Exception e) {
+          l.rows = original;
+          l.rebuildOwners();
+          throw e;
+        }
+      }
+    } finally {
+      for (File tmp : pending.keySet()) tmp.delete();
+      if (!committed) for (File file : created) file.delete();
+    }
+  }
+
+  static void restore(Library l, File archive) throws Exception {
+    try (ZipFile zip = new ZipFile(archive)) {
+      ZipEntry catalog = zip.getEntry(INDEX);
+      if (catalog == null) throw new IOException("Выберите архив Free Book Reader");
+      JSONObject incoming = parse(zip.getInputStream(catalog));
+      Map<String, Payload> fonts = new HashMap<>();
+      Enumeration<? extends ZipEntry> files = zip.entries();
+      while (files.hasMoreElements()) {
+        ZipEntry entry = files.nextElement();
+        if (entry.getName().startsWith("fonts/") && !entry.isDirectory())
+          fonts.put(entry.getName().substring(6), k -> zip.getInputStream(entry));
+      }
+      merge(
+          l,
+          incoming,
+          id -> {
+            ZipEntry book = zip.getEntry("books/" + id);
+            if (book == null && incoming.getJSONObject(id).optBoolean("packed"))
+              throw new IOException("Архив неполон");
+            return book == null ? null : zip.getInputStream(book);
+          },
+          fonts);
+    }
+  }
+
+  static File[] fonts(Library l) {
+    File[] a =
+        new File(l.dir, "fonts")
+            .listFiles(f -> f.isFile() && f.getName().matches("(?i).+\\.(ttf|otf|woff2?)"));
+    return a == null ? new File[0] : a;
+  }
+
+  static void backup(Library l, File output) throws Exception {
+    JSONObject manifest = exportIndex(l);
+    try (ZipOutputStream zip =
+        new ZipOutputStream(new BufferedOutputStream(new FileOutputStream(output)))) {
+      zip.setLevel(1);
+      for (Iterator<String> it = manifest.keys(); it.hasNext(); ) {
+        String id = it.next();
+        if (!id.matches(BOOK)) continue;
+        JSONObject row = manifest.getJSONObject(id);
+        row.remove("packed");
+        if (l.rows.getJSONObject(id).getJSONArray("sources").length() == 0) continue;
+        try (InputStream in = l.book(id)) {
+          zip.putNextEntry(new ZipEntry("books/" + id));
+          java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
+          Library.copy(new java.security.DigestInputStream(in, digest), zip);
+          zip.closeEntry();
+          if (!Library.hex(digest.digest()).equals(id))
+            throw new IOException("Книга изменилась. Обновите папки: " + row.getString("name"));
+          row.put("packed", true);
+        }
+      }
+      for (File font : fonts(l)) {
+        zip.putNextEntry(new ZipEntry("fonts/" + font.getName()));
+        Library.copy(new FileInputStream(font), zip);
+        zip.closeEntry();
+      }
+      zip.putNextEntry(new ZipEntry(INDEX));
+      zip.write(manifest.toString().getBytes(StandardCharsets.UTF_8));
+      zip.closeEntry();
+    }
   }
 
   static void sync(Library l, Uri target, boolean read, boolean write) throws Exception {
-    File tmp = new File(l.ctx.getCacheDir(), "snapshot.zip");
-    if (read) {
-      try (OutputStream out = new FileOutputStream(tmp)) {
-        Library.copy(l.resolver.openInputStream(target), out);
+    File prior = File.createTempFile("incoming", ".zip", l.ctx.getCacheDir());
+    File next = File.createTempFile("export", ".zip", l.ctx.getCacheDir());
+    try {
+      if (read) {
+        try (OutputStream out = new FileOutputStream(prior)) {
+          Library.copy(l.resolver.openInputStream(target), out);
+        }
+        restore(l, prior);
       }
-      try (ZipFile zip = new ZipFile(tmp)) {
-        ZipEntry index = zip.getEntry("free-reader-v1.json");
-        if (index == null || index.getSize() > 64000000) throw new IOException("Неизвестный архив");
-        ByteArrayOutputStream data = new ByteArrayOutputStream();
-        Library.copy(zip.getInputStream(index), data);
-        JSONObject incoming = new JSONObject(data.toString("UTF-8"));
-        for (Iterator<String> it = incoming.keys(); it.hasNext(); ) {
-          String id = it.next();
-          if (!id.matches("[0-9a-f]{64}|settings|mark-[a-zA-Z0-9-]+")) continue;
-          JSONObject remote = incoming.getJSONObject(id), local = l.rows.optJSONObject(id);
-          remote.remove("sources");
-          remote.put("id", id);
-          if (id.length() == 64) {
-            JSONArray sources = local == null ? new JSONArray() : local.getJSONArray("sources");
-            remote.put("sources", sources);
-            ZipEntry file = zip.getEntry("books/" + id);
-            boolean missing = true;
-            try (InputStream ignored = l.book(id)) {
-              missing = false;
+      if (write) {
+        backup(l, next);
+        if (read
+            && !Library.digest(new FileInputStream(prior))
+                .equals(Library.digest(l.resolver.openInputStream(target))))
+          throw new IOException("Архив изменился на другом устройстве. Повторите синхронизацию.");
+        try (OutputStream out = l.resolver.openOutputStream(target, "wt")) {
+          Library.copy(new FileInputStream(next), out);
+        } catch (Exception e) {
+          if (read)
+            try (OutputStream out = l.resolver.openOutputStream(target, "wt")) {
+              Library.copy(new FileInputStream(prior), out);
             } catch (Exception ignored) {
             }
-            if (missing && file != null) {
-              sources = new JSONArray();
-              remote.put("sources", sources);
-              if (local != null) local.put("sources", sources);
-              String name = Library.safeName(remote.getString("name"));
-              if (!Library.accepts(name) || file.getSize() > l.dir.getUsableSpace() / 2)
-                throw new IOException("Нельзя восстановить " + name);
-              File dest = new File(l.books, id.substring(0, 12) + "-" + name);
-              File staged = new File(l.dir, "incoming");
-              try (OutputStream out = new FileOutputStream(staged)) {
-                Library.copy(zip.getInputStream(file), out);
-              }
-              if (!Library.digest(new FileInputStream(staged)).equals(id) || !staged.renameTo(dest))
-                throw new IOException("Повреждён файл " + name);
-              sources.put(
-                  new JSONObject()
-                      .put("uri", Uri.fromFile(dest).toString())
-                      .put("folder", "Из архива")
-                      .put("name", name));
-            }
-          }
-          if (local == null || remote.optLong("changed") > local.optLong("changed"))
-            l.rows.put(id, remote);
+          throw e;
         }
-        l.rebuildOwners();
-        l.save();
       }
+    } finally {
+      prior.delete();
+      next.delete();
     }
-    if (write) {
-      JSONObject manifest = new JSONObject(l.rows.toString());
-      try (ZipOutputStream zip =
-          new ZipOutputStream(new BufferedOutputStream(new FileOutputStream(tmp)))) {
-        zip.setLevel(1);
-        for (Iterator<String> it = manifest.keys(); it.hasNext(); ) {
-          String id = it.next();
-          JSONObject r = manifest.getJSONObject(id);
-          if (r.remove("sources") != null) {
-            InputStream in;
-            try {
-              in = l.book(id);
-            } catch (Exception unavailable) {
-              continue;
-            }
-            zip.putNextEntry(new ZipEntry("books/" + id));
-            Library.copy(in, zip);
-            zip.closeEntry();
-          }
-        }
-        zip.putNextEntry(new ZipEntry("free-reader-v1.json"));
-        zip.write(manifest.toString().getBytes(StandardCharsets.UTF_8));
-        zip.closeEntry();
-      }
-      try (OutputStream out = l.resolver.openOutputStream(target, "wt")) {
-        Library.copy(new FileInputStream(tmp), out);
-      }
-    }
-    tmp.delete();
-    if (target.toString().equals(l.prefs.getString("cloud", "")))
-      l.prefs.edit().putLong("last", System.currentTimeMillis()).remove("error").apply();
   }
 }

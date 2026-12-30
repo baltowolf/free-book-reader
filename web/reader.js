@@ -47,7 +47,11 @@ let book,
   resize,
   scrollTimer,
   thumbnails,
-  chooseReject
+  drawing = 0,
+  member = '',
+  position = null,
+  queryVersion = 0,
+  retainedOffset = 0
 const themes = [
   ['День', '#fcfbf7', '#262722'],
   ['Ночь', '#151918', '#d6d9ce'],
@@ -61,7 +65,7 @@ const view = () => $('#viewport')
 const body = () => $('#paper')
 const isVertical = () => pref().vertical && !fixed()
 const delay = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
-const collection = () => marks().filter((m) => m.book === book.id)
+const collection = () => marks().filter((m) => m.book === book.id && (m.member || '') === member)
 const goMark = (m) => {
   close()
   jump(fixed() ? m.page : atPage(m.offset ?? 0), true)
@@ -73,6 +77,7 @@ export function createMark(b, type, after) {
     book: b.id,
     type,
     at: Date.now(),
+    member: here ? member : '',
     page: here ? page : 0,
     offset: here ? startOf(page) : 0,
     color: 0,
@@ -128,11 +133,23 @@ export async function openBook(b, after, mark, listen = false) {
   try {
     const res = await fetch('/book/' + b.id)
     if (!res.ok) throw Error('Файл недоступен. Выберите его заново.')
-    const loaded = await parse(b.name, new Uint8Array(await res.arrayBuffer()), choose)
-    if (id !== generation) return
+    const loaded = await parse(b.name, new Uint8Array(await res.arrayBuffer()), (files) =>
+      mark?.member && files.includes(mark.member) ? mark.member : choose(files),
+    )
+    if (id !== generation) {
+      loaded.dispose?.()
+      return
+    }
     doc = loaded
+    member = loaded.member || ''
+    position = member ? b.positions?.find((p) => p.member === member) || { member } : b
+    past = Array.isArray(position.history) ? position.history.slice(-25) : []
+    zoom = clamp(Number(position.zoom) || 1, 1, 4)
+    crop = clamp(Number(position.crop) || 0, 0, 25)
+    modeText = !!(fixed() && position.modeText)
+    retainedOffset = mark?.offset ?? position.offset ?? 0
     if (!doc.html && !doc.count) throw Error('В файле нет доступных страниц')
-    if (!b.edited)
+    if (!b.edited && !member)
       for (const k of ['title', 'author', 'series', 'lang', 'description'])
         if (doc[k] && typeof doc[k] === 'string') b[k] = doc[k]
     b.read = Date.now()
@@ -169,7 +186,8 @@ export async function openBook(b, after, mark, listen = false) {
     style()
     await delay()
     if (!book || id !== generation) return
-    await layout(mark?.offset ?? b.offset ?? 0, mark?.page ?? b.page ?? 0)
+    await layout(retainedOffset, mark?.page ?? position.page ?? 0)
+    if (mark?.length && fixed() && offsets.length) scrollToText(mark.offset, mark.length)
     busy(false)
     if (listen) listenMenu()
   } catch (err) {
@@ -183,6 +201,8 @@ export async function openBook(b, after, mark, listen = false) {
 export function backReader() {
   if (!book) return
   ++generation
+  ++queryVersion
+  ++drawing
   clearTimeout(resize)
   clearTimeout(scrollTimer)
   close()
@@ -190,7 +210,8 @@ export function backReader() {
   thumbnails?.disconnect()
   CSS.highlights?.clear()
   doc?.dispose?.()
-  book = doc = selection = null
+  book = doc = selection = position = null
+  member = ''
   full = ''
   offsets = []
   toc = []
@@ -205,7 +226,10 @@ export function backReader() {
   done?.()
 }
 export function readerRefresh() {
-  if (book && state.rows[book.id]) book = state.rows[book.id]
+  if (book && state.rows[book.id]) {
+    book = state.rows[book.id]
+    position = member ? book.positions?.find((p) => p.member === member) || position : book
+  }
   if (doc && body()) highlight()
 }
 function style() {
@@ -269,7 +293,7 @@ function pageFor(rect) {
     Math.floor(
       isVertical()
         ? (rect.top - base.top + v.scrollTop + 1) / v.clientHeight
-        : (rect.left - base.left + v.scrollLeft + 1) / v.clientWidth,
+        : (rect.left - base.left + v.scrollLeft + 1) / base.width,
     ),
   )
 }
@@ -323,19 +347,56 @@ async function layout(offset, n) {
     v.scrollTo(0, 0)
     body().style.setProperty('--width', v.clientWidth + 'px')
     body().style.setProperty('--height', v.clientHeight + 'px')
-    count = Math.max(1, Math.round(v.scrollWidth / v.clientWidth))
+    count = Math.max(1, Math.round(v.scrollWidth / v.getBoundingClientRect().width))
     if (isVertical()) count = Math.max(1, Math.ceil(v.scrollHeight / v.clientHeight))
     toc = $$('h1,h2,h3,h4', body()).map((h) => ({
       title: h.textContent.trim(),
       page: pageFor(h.getBoundingClientRect()),
     }))
+    if (doc.outline?.length) {
+      const anchors = new Map($$('[data-anchor]', body()).map((a) => [a.dataset.anchor, a]))
+      const outline = doc.outline
+        .filter((t) => anchors.has(t.anchor))
+        .map((t) => ({ title: t.title, page: pageFor(anchors.get(t.anchor).getBoundingClientRect()) }))
+      if (outline.length) toc = outline
+    }
     n = atPage(offset)
   }
-  await jump(n)
+  await jump(n, false, offset)
 }
-async function jump(n, remember = false) {
+function textLayer(parent, zones) {
+  if (!zones.length) return
+  const layer = document.createElement('div')
+  layer.className = 'text-overlay'
+  const ctx = document.createElement('canvas').getContext('2d')
+  const width = parent.getBoundingClientRect().width,
+    height = parent.getBoundingClientRect().height
+  for (const z of zones) {
+    const el = document.createElement('span')
+    const font = Math.max(1, height * z.h)
+    ctx.font = font + 'px sans-serif'
+    const scale = (z.w * width) / (ctx.measureText(z.text.trimEnd()).width || 1)
+    el.style.cssText = `top:${z.y * 100}%;left:${z.x * 100}%;font-size:${font}px;transform:rotate(${z.angle || 0}rad) scaleX(${scale || 1})`
+    el.textContent = z.text
+    layer.append(el)
+  }
+  parent.append(layer)
+}
+function scrollToText(offset, length) {
+  if (!offsets.length) return
+  const r = range(offset, offset + length).getBoundingClientRect(),
+    v = view(),
+    box = v.getBoundingClientRect()
+  v.scrollTop += r.top - box.top - v.clientHeight * 0.35
+  v.scrollLeft += r.left - box.left - v.clientWidth * 0.3
+}
+async function jump(n, remember = false, anchor = null) {
   if (!book || !doc || !view()) return
-  if (remember && n !== page) past.push(page)
+  const renderId = ++drawing
+  if (remember && n !== page) {
+    past.push(page)
+    past = past.slice(-25)
+  }
   page = clamp(Math.trunc(n) || 0, 0, count - 1)
   selection = null
   $('#selection').hidden = true
@@ -348,18 +409,30 @@ async function jump(n, remember = false) {
       el.className = 'extracted'
       el.textContent = (await d.text(page)) || 'У страницы нет текстового слоя'
     } else await d.draw(page, el, Math.min(2600, Math.round(v.clientWidth * devicePixelRatio * zoom)))
-    if (requested !== page || d !== doc) return
+    const zones =
+      !modeText && d.zones
+        ? await Promise.resolve()
+            .then(() => d.zones(requested))
+            .catch(() => [])
+        : []
+    if (renderId !== drawing || requested !== page || d !== doc) return
     body().replaceChildren(el)
     if (!modeText) {
-      el.style.width = zoom * (100 + crop * 2) + '%'
-      el.style.marginLeft = -crop + '%'
+      const holder = document.createElement('div')
+      holder.className = 'facsimile'
+      holder.style.width = zoom * (100 + crop * 2) + '%'
+      holder.style.marginLeft = -crop + '%'
+      body().replaceChildren(holder)
+      holder.append(el)
+      textLayer(holder, zones)
       el.style.filter =
         pref().theme === 1 ? 'invert(1) hue-rotate(180deg)' : pref().theme === 2 ? 'sepia(.4)' : ''
     }
     v.scrollTo(0, 0)
     indexText()
   } else if (isVertical()) v.scrollTop = v.clientHeight * page
-  else v.scrollLeft = v.clientWidth * page
+  else v.scrollLeft = v.getBoundingClientRect().width * page
+  retainedOffset = anchor ?? startOf(page)
   progress()
   highlight()
 }
@@ -384,8 +457,29 @@ function progress() {
     (m) => m.type === 'Закладка' && (fixed() ? m.page : atPage(m.offset)) === page,
   )
   $('#reading header button:last-child').classList.toggle('marked', bookmarked)
-  Object.assign(book, { page, offset: startOf(page), percent: pct, read: Date.now() })
-  save(book)
+  const values = {
+    page,
+    offset: retainedOffset,
+    percent: pct,
+    read: Date.now(),
+    history: past,
+    zoom,
+    crop,
+    modeText,
+  }
+  Object.assign(book, values)
+  if (member) {
+    position = { ...values, member }
+    book.positions = [...(book.positions || []).filter((p) => p.member !== member), position]
+    book.member = member
+  }
+  save(book, [
+    ...Object.keys(values),
+    'positions',
+    'member',
+    'status',
+    ...(!member && !book.edited ? ['title', 'author', 'series', 'lang', 'description'] : []),
+  ])
 }
 function bookmark() {
   const exists = collection().find(
@@ -423,6 +517,7 @@ function bind() {
   const v = view()
   $('#seek').oninput = (e) => jump(+e.target.value)
   let touch,
+    onEdge,
     swiped = 0,
     pinch,
     atStart,
@@ -431,6 +526,7 @@ function bind() {
     atStart = v.scrollTop <= 1
     atEnd = v.scrollTop + v.clientHeight >= v.scrollHeight - 2
     touch = e.touches[0]
+    onEdge = touch.clientX - v.getBoundingClientRect().left < 22
     pinch = e.touches.length > 1 ? distance(e) : 0
     function distance(ev) {
       return Math.hypot(ev.touches[1].clientX - touch.clientX, ev.touches[1].clientY - touch.clientY)
@@ -446,8 +542,8 @@ function bind() {
           dist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY)
         zoom = clamp((zoom * dist) / pinch, 1, 4)
         pinch = dist
-        if ($('canvas', v)) $('canvas', v).style.width = zoom * 100 + '%'
-      } else if (touch.clientX < 22 && Math.abs(touch.clientY - e.touches[0].clientY) > 3) {
+        if ($('.facsimile', v)) $('.facsimile', v).style.width = zoom * (100 + 2 * crop) + '%'
+      } else if (onEdge && !pinch && Math.abs(touch.clientY - e.touches[0].clientY) > 3) {
         e.preventDefault()
         const p = pref()
         p.brightness = clamp(
@@ -472,14 +568,14 @@ function bind() {
       }
       return
     }
-    if (touch.clientX < 22) save(pref())
+    if (onEdge) save(pref())
     const dx = touch.clientX - e.changedTouches[0].clientX,
       dy = touch.clientY - e.changedTouches[0].clientY
     if (
       fixed() &&
       pref().vertical &&
       zoom === 1 &&
-      touch.clientX > 22 &&
+      !onEdge &&
       Math.abs(dy) > 58 &&
       Math.abs(dy) > Math.abs(dx) &&
       ((atStart && dy < 0) || (atEnd && dy > 0))
@@ -544,6 +640,7 @@ function bind() {
         v.scrollHeight - v.scrollTop - v.clientHeight < 2
           ? count - 1
           : Math.floor(v.scrollTop / v.clientHeight)
+      retainedOffset = startOf(page)
       progress()
     }, 180)
   }
@@ -551,7 +648,7 @@ function bind() {
 function reflow() {
   clearTimeout(resize)
   resize = setTimeout(() => {
-    if (book && doc && body()) layout(book.offset || 0, book.page || 0)
+    if (book && doc && body()) layout(retainedOffset, page)
   }, 100)
 }
 window.addEventListener('resize', reflow)
@@ -631,12 +728,21 @@ function contents() {
 function extras() {
   sheet(
     'Книга',
-    row('NotebookPen', 'Отзыв о книге', () => annotate('Отзыв')) +
+    (state.kids?.length
+      ? ''
+      : row('Baby', 'Детский режим', () => {
+          const id = book.id
+          backReader()
+          window.reader.child(id)
+        })) +
+      row('NotebookPen', 'Отзыв о книге', () => annotate('Отзыв')) +
       row('Clock', 'История и заметки', contents) +
-      row('PanelsTopLeft', 'Новое окно', () => {
-        close()
-        send('window', { id: book.id })
-      }) +
+      (state.kids?.length
+        ? ''
+        : row('PanelsTopLeft', 'Новое окно', () => {
+            close()
+            send('window', { id: book.id })
+          })) +
       (fixed()
         ? row('FileText', modeText ? 'Показать оригинал' : 'Текст страницы', () => {
             close()
@@ -706,9 +812,14 @@ function grid() {
   $$('.tile').forEach((t) => thumbnails.observe(t))
   $('.chosen', tiles)?.scrollIntoView({ block: 'center' })
 }
-async function scanText(begin, fn) {
+async function scanText(begin, fn, valid = () => true) {
   const current = doc
-  for (let n = begin; n < count && doc === current; n++) fn(await current.text(n), n)
+  for (let n = begin; n < count && doc === current && valid(); n++) {
+    const value = await current.text(n)
+    if (doc !== current || !valid()) return
+    fn(value, n)
+    if (n % 12 === 11) await new Promise((r) => setTimeout(r, 0))
+  }
 }
 function search() {
   sheet(
@@ -726,9 +837,15 @@ function search() {
     query = val('query')
     hit = -1
     results = []
-    if (!query) return highlight()
+    const request = ++queryVersion
+    if (!query) {
+      $('#found').replaceChildren()
+      highlight()
+      return
+    }
     $('#found').textContent = 'Ищем…'
     const collect = (s, n) => {
+      if (request !== queryVersion) return
       for (const offset of matches(s, query))
         results.push({
           offset,
@@ -736,7 +853,7 @@ function search() {
           preview: s.slice(Math.max(0, offset - 30), offset + query.length + 50),
         })
     }
-    if (fixed()) await scanText(0, collect)
+    if (fixed()) await scanText(0, collect, () => request === queryVersion)
     else collect(full, 0)
     present()
     highlight()
@@ -757,12 +874,16 @@ async function showHit(i) {
   close()
   hit = (i + results.length) % results.length
   const r = results[hit]
-  if (fixed()) modeText = true
+  if (fixed() && !doc.zones) modeText = true
   await jump(fixed() ? r.page : atPage(r.offset), true)
-  if (fixed())
-    view().scrollTop =
-      range(r.offset, r.offset + query.length).getBoundingClientRect().top -
-      view().getBoundingClientRect().top
+  if (!book || !view()) return
+  if (fixed()) {
+    if (!offsets.length) {
+      modeText = true
+      await jump(r.page)
+    }
+    scrollToText(r.offset, query.length)
+  }
   $('.hit')?.remove()
   $('#reading').insertAdjacentHTML(
     'beforeend',
@@ -802,12 +923,14 @@ function listenMenu() {
             })
             busy(false)
           } else {
+            if (!full.trim()) return message('Нет текста для озвучки')
             const readRange = range(startOf(page), full.length)
             const chunk = document.createElement('div')
             chunk.append(readRange.cloneContents())
             for (const block of $$('p,br,h1,h2,h3,h4,li', chunk)) block.append('\n')
             text = chunk.textContent
           }
+          if (!book) return
           if (!text.trim()) return message('Нет текста для озвучки')
           send('speak', { title: book.title, text, rate: p.rate, timer: p.timer, lang: p.voice })
           message('Управление в уведомлении')

@@ -119,3 +119,14 @@ export function matches(text, query) {
   for (let i = s.indexOf(q); i >= 0; i = s.indexOf(q, i + q.length)) out.push(i)
   return out
 }
+
+// The DjVu module sets its selected variant before the WebAssembly exports are ready.
+// All callers, including background cover generation, must await the same initialization.
+export function djvuLoader(load) {
+  let ready
+  return () =>
+    (ready ??= load().then(async (lib) => {
+      await lib.default()
+      return lib
+    }))
+}
