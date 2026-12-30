@@ -233,6 +233,7 @@ export const defaults = {
 export const pref = () => (state.rows.settings ??= JSON.parse(JSON.stringify(defaults)))
 export function save(r, fields) {
   state.rows[r.id] = r
+  if (state.cloud) state.pendingSync = true
   send('save', fields ? { ...r, fields } : r)
 }
 export const marks = () =>

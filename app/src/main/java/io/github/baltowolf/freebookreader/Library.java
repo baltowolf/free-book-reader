@@ -270,6 +270,10 @@ final class Library {
   final Set<String> scannedPaths = new HashSet<>();
 
   void scan() throws Exception {
+    scan(true);
+  }
+
+  void scan(boolean enqueueChanges) throws Exception {
     scannedPaths.clear();
     nodes.clear();
     Map<String, String> known = new HashMap<>();
@@ -305,7 +309,7 @@ final class Library {
     prefs.edit().putString("folders", folders.toString()).apply();
     if (pendingScan) {
       save();
-      Sync.changed(this);
+      if (enqueueChanges) Sync.changed(this);
     }
   }
 
@@ -439,6 +443,9 @@ final class Library {
         .put("treeSync", prefs.getBoolean("treeSync", false))
         .put("cloud", prefs.contains("cloud"))
         .put("last", prefs.getLong("last", 0))
+        .put("pendingSync", prefs.getBoolean("pendingSync", false))
+        .put("lastPush", prefs.getLong("lastPush", 0))
+        .put("lastPeriodic", prefs.getLong("lastPeriodic", 0))
         .put("error", prefs.getString("error", ""))
         .put("donate", BuildConfig.DONATE.startsWith("https://"))
         .put("fonts", new JSONArray(Arrays.asList(fonts == null ? new String[0] : fonts)));

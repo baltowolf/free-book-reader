@@ -1050,3 +1050,30 @@ output {
 .text-overlay {
   opacity: 0.55;
 }
+.auto-status {
+  margin: 12px 0;
+  padding: 14px;
+  background: #e7eee4;
+  color: #173c36;
+  border-radius: 16px;
+  font-size: 0.9rem;
+  line-height: 1.5;
+}
+.auto-status div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0 8px;
+  margin: 6px 0;
+}
+.auto-status span {
+  font-variant-numeric: tabular-nums;
+}
+.auto-status small {
+  display: block;
+  color: #465f55;
+}
+.auto-status p {
+  color: #82431b;
+  margin: 6px 0;
+}

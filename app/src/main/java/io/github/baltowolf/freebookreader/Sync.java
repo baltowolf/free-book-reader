@@ -3,45 +3,63 @@ package io.github.baltowolf.freebookreader;
 import android.app.job.*;
 import android.content.*;
 import android.net.Uri;
+import android.os.PersistableBundle;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.Future;
 import java.util.zip.*;
 import org.json.*;
 
 public class Sync extends JobService {
   static final int MAX_INDEX = 64 * 1024 * 1024;
-  static final long INTERVAL = 30 * 60 * 1000L;
+  static final long INTERVAL = 30 * 60 * 1000L, DRIVE_INTERVAL = 15 * 60 * 1000L;
+  static final long AFTER_CHANGE = 60_000L;
   static final int PERIODIC = 71, PUSH = 72;
   static final String INDEX = "free-reader-v1.json";
   static final String BOOK = "[0-9a-f]{64}";
 
+  static JobInfo plan(Context c, boolean drive, int id) {
+    PersistableBundle extras = new PersistableBundle();
+    extras.putBoolean("drive", drive);
+    JobInfo.Builder job =
+        new JobInfo.Builder(id, new ComponentName(c, Sync.class))
+            .setPersisted(true)
+            .setExtras(extras)
+            .setRequiredNetworkType(drive ? JobInfo.NETWORK_TYPE_ANY : JobInfo.NETWORK_TYPE_NONE);
+    if (id == PERIODIC) job.setPeriodic(drive ? DRIVE_INTERVAL : INTERVAL);
+    else job.setMinimumLatency(AFTER_CHANGE);
+    return job.build();
+  }
+
+  static boolean matches(JobInfo saved, JobInfo wanted) {
+    return saved != null
+        && saved.isPersisted()
+        && saved.getService().equals(wanted.getService())
+        && saved.getExtras().containsKey("drive")
+        && saved.getExtras().getBoolean("drive") == wanted.getExtras().getBoolean("drive")
+        && saved.isPeriodic() == wanted.isPeriodic()
+        && (!wanted.isPeriodic() || saved.getIntervalMillis() == wanted.getIntervalMillis());
+  }
+
   static void schedule(Context c) {
+    Library l = Library.of(c);
+    if (!l.prefs.contains("cloud")) return;
     JobScheduler js = c.getSystemService(JobScheduler.class);
-    JobInfo job = js.getPendingJob(PERIODIC);
-    if (job == null || !job.isPersisted())
-      js.schedule(
-          new JobInfo.Builder(PERIODIC, new ComponentName(c, Sync.class))
-              .setRequiredNetworkType(
-                  DriveSync.enabled(Library.of(c))
-                      ? JobInfo.NETWORK_TYPE_ANY
-                      : JobInfo.NETWORK_TYPE_NONE)
-              .setPeriodic(INTERVAL)
-              .setPersisted(true)
-              .build());
+    JobInfo periodic = plan(c, DriveSync.enabled(l), PERIODIC);
+    if (!matches(js.getPendingJob(PERIODIC), periodic)) js.schedule(periodic);
+    if (l.prefs.getBoolean("pendingSync", false)) changed(l);
   }
 
   static void changed(Library l) {
     if (!l.prefs.contains("cloud")) return;
+    // Keep the first change's timer. After a successful run the next edit needs
+    // a new timer even if Android still lists the previous job as finishing.
+    boolean pending = l.prefs.getBoolean("pendingSync", false);
+    if (!pending) l.prefs.edit().putBoolean("pendingSync", true).apply();
     JobScheduler js = l.ctx.getSystemService(JobScheduler.class);
-    if (js.getPendingJob(PUSH) == null)
-      js.schedule(
-          new JobInfo.Builder(PUSH, new ComponentName(l.ctx, Sync.class))
-              .setRequiredNetworkType(
-                  DriveSync.enabled(l) ? JobInfo.NETWORK_TYPE_ANY : JobInfo.NETWORK_TYPE_NONE)
-              .setMinimumLatency(60000)
-              .setPersisted(true)
-              .build());
+    JobInfo push = plan(l.ctx, DriveSync.enabled(l), PUSH);
+    if (!pending || !matches(js.getPendingJob(PUSH), push)) js.schedule(push);
   }
 
   static void disconnect(Library l) {
@@ -51,6 +69,9 @@ public class Sync extends JobService {
     l.prefs
         .edit()
         .remove("cloud")
+        .remove("pendingSync")
+        .remove("lastPush")
+        .remove("lastPeriodic")
         .remove("driveReceived")
         .remove("driveSent")
         .remove("driveDevices")
@@ -62,16 +83,30 @@ public class Sync extends JobService {
         .apply();
   }
 
+  static void completed(Library l, int job) {
+    long now = System.currentTimeMillis();
+    SharedPreferences.Editor change =
+        l.prefs.edit().putLong("last", now).remove("error").remove("pendingSync");
+    if (job == PERIODIC) change.putLong("lastPeriodic", now);
+    if (job == PUSH) change.putLong("lastPush", now);
+    change.apply();
+  }
+
   static void run(Library l) throws Exception {
+    run(l, 0);
+  }
+
+  private static void run(Library l, int job) throws Exception {
     if (!l.prefs.contains("cloud")) return;
     try {
-      l.scan();
+      l.scan(false);
       Uri target = Uri.parse(l.prefs.getString("cloud", ""));
       if (DriveSync.enabled(l)) DriveSync.run(l, null);
       else if (l.prefs.getBoolean("treeSync", false)) FolderSync.run(l, target);
       else sync(l, target, true, true);
-      l.prefs.edit().putLong("last", System.currentTimeMillis()).remove("error").apply();
+      completed(l, job);
     } catch (Exception e) {
+      if (Thread.currentThread().isInterrupted()) throw e;
       l.prefs
           .edit()
           .putString("error", e.getMessage() == null ? "Проверьте доступ к облаку" : e.getMessage())
@@ -80,24 +115,50 @@ public class Sync extends JobService {
     }
   }
 
+  // Android can run both jobs on one service. Only the main looper owns this map.
+  private final Map<Integer, Work> running = new HashMap<>();
+
+  private final class Work implements Runnable {
+    final JobParameters params;
+    Future<?> task;
+
+    Work(JobParameters params) {
+      this.params = params;
+    }
+
+    @Override
+    public void run() {
+      int id = params.getJobId();
+      boolean retry = false;
+      try {
+        Sync.run(Library.of(Sync.this), id);
+      } catch (Exception failure) {
+        retry = id == PUSH && !DriveSync.LOGIN.equals(failure.getMessage());
+      }
+      boolean again = retry;
+      new android.os.Handler(getMainLooper())
+          .post(
+              () -> {
+                if (!running.remove(id, this)) return;
+                jobFinished(params, again);
+                ((ReaderApp) getApplication()).notifySync();
+              });
+    }
+  }
+
   @Override
   public boolean onStartJob(JobParameters p) {
-    Library.queue.execute(
-        () -> {
-          boolean retry = false;
-          try {
-            run(Library.of(this));
-          } catch (Exception e) {
-            retry = p.getJobId() == PUSH && !DriveSync.LOGIN.equals(e.getMessage());
-          }
-          jobFinished(p, retry);
-          ((ReaderApp) getApplication()).notifySync();
-        });
+    Work work = new Work(p);
+    Work previous = running.put(p.getJobId(), work);
+    if (previous != null) previous.task.cancel(true);
+    work.task = Library.queue.submit(work);
     return true;
   }
 
   @Override
   public boolean onStopJob(JobParameters p) {
+    Work work = running.remove(p.getJobId());
+    if (work != null) work.task.cancel(true);
     return p.getJobId() == PUSH;
   }
 

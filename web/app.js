@@ -646,7 +646,7 @@ function more() {
           .join('') || '<p>Нет скрытых книг</p>',
       ),
     ) +
-    '<h3>Free Book Reader · 0.4.0</h3>' +
+    '<h3>Free Book Reader · 0.5.0</h3>' +
     row('HandHeart', 'Поддержать проект', () =>
       sheet(
         'Поддержать проект',
@@ -662,6 +662,15 @@ function more() {
     ) +
     btn('CircleStop', 'Остановить озвучку', () => send('stop'), 'wide')
   )
+}
+function autoStatus() {
+  const format = (at) => (at ? new Date(at).toLocaleString('ru') : 'пока не было')
+  return `<section class="auto-status"><strong>Фоновая синхронизация</strong>
+    ${state.pendingSync ? '<p>Изменения ожидают отправки</p>' : ''}
+    <div>После изменений <span>${format(state.lastPush)}</span></div>
+    <div>По расписанию <span>${format(state.lastPeriodic)}</span></div>
+    <small>Интервал проверки — ${state.drive ? 15 : 30} мин. Время запуска выбирает Android.</small>
+    </section>`
 }
 function cloud() {
   const authorize = () =>
@@ -692,6 +701,7 @@ function cloud() {
             },
             'Последний обмен · ' + new Date(state.last).toLocaleString('ru'),
           ) +
+          autoStatus() +
           (state.drive
             ? row(
                 'Cloud',

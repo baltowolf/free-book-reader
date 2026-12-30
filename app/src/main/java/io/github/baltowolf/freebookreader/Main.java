@@ -263,6 +263,7 @@ public class Main extends Activity {
             publish("");
             id = lib.single(i.getData(), true);
             lib.save();
+            Sync.changed(lib);
           }
           publish(id);
           if (!lib.roots().isEmpty() || lib.prefs.getBoolean("allFiles", false)) refresh(true);
@@ -334,8 +335,9 @@ public class Main extends Activity {
           () -> {
             lib = Library.of(this);
             try {
-              lib.scan();
+              lib.scan(false);
               DriveSync.run(lib, grant);
+              Sync.completed(lib, 0);
               Sync.schedule(this);
             } catch (Exception failure) {
               lib.prefs
@@ -496,7 +498,7 @@ public class Main extends Activity {
               message("Архив обработан");
               break;
           }
-          if (kind == BOOK || kind == FOLDER || kind == FONT) Sync.changed(lib);
+          if (kind == BOOK || kind == FOLDER || kind == FONT || kind == RESTORE) Sync.changed(lib);
           publish(open);
         });
   }

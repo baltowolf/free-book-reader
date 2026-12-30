@@ -2,12 +2,16 @@ package io.github.baltowolf.freebookreader;
 
 import android.accounts.Account;
 import com.google.android.gms.auth.api.identity.*;
+import com.google.android.gms.common.api.ApiException;
+import com.google.android.gms.common.api.CommonStatusCodes;
 import com.google.android.gms.common.api.Scope;
 import com.google.android.gms.tasks.Tasks;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.json.*;
 
 final class DriveSync {
@@ -38,6 +42,25 @@ final class DriveSync {
     return result.getAccessToken();
   }
 
+  static IOException authorizationFailure(Exception error) {
+    Throwable cause = error instanceof ExecutionException ? error.getCause() : error;
+    if (cause instanceof InterruptedException) {
+      Thread.currentThread().interrupt();
+      return new InterruptedIOException();
+    }
+    if (cause instanceof TimeoutException
+        || cause instanceof ApiException api
+            && switch (api.getStatusCode()) {
+              case CommonStatusCodes.NETWORK_ERROR,
+                  CommonStatusCodes.TIMEOUT,
+                  CommonStatusCodes.INTERNAL_ERROR,
+                  CommonStatusCodes.API_NOT_CONNECTED ->
+                  true;
+              default -> false;
+            }) return new IOException("Сервисы Google временно недоступны. Повторим обмен позже.");
+    return new IOException(LOGIN);
+  }
+
   private static String silent(Library l) throws IOException {
     try {
       return token(
@@ -46,7 +69,7 @@ final class DriveSync {
               30,
               TimeUnit.SECONDS));
     } catch (Exception e) {
-      throw new IOException(LOGIN);
+      throw authorizationFailure(e);
     }
   }
 
@@ -65,7 +88,7 @@ final class DriveSync {
               15,
               TimeUnit.SECONDS);
         } catch (Exception e) {
-          throw new IOException(LOGIN);
+          throw authorizationFailure(e);
         }
         if (!enabled(l)) throw new IOException(LOGIN);
         current = silent(l);

@@ -38,6 +38,7 @@ final class DriveApi {
   private HttpURLConnection request(
       String url, String method, byte[] body, int length, String mime, String range, long total)
       throws IOException {
+    if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
     URL dest = URI.create(url).toURL();
     if (!"https".equals(dest.getProtocol())
         || !"www.googleapis.com".equals(dest.getHost())

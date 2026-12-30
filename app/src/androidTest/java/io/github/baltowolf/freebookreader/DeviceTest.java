@@ -178,6 +178,8 @@ public class DeviceTest extends Instrumentation {
           .edit()
           .remove("error")
           .putString("cloud", DriveSync.TARGET)
+          .putBoolean("pendingSync", true)
+          .putLong("lastPeriodic", System.currentTimeMillis())
           .putInt("driveDevices", 2)
           .putInt("driveReceived", 3)
           .putInt("driveSent", 1)
@@ -186,6 +188,8 @@ public class DeviceTest extends Instrumentation {
       app.notifySync();
       until(
           "q('.sheet')?.innerText.includes('Получено книг · 3') &&"
+              + " q('.auto-status')?.innerText.includes('Изменения ожидают отправки') &&"
+              + " q('.auto-status').innerText.includes('15 мин') &&"
               + " q('.sheet').innerText.includes('Отправлено · 1') &&"
               + " !q('.sheet').innerText.includes('test connection failure')");
       Sync.disconnect(lib);

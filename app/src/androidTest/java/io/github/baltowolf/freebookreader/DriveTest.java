@@ -2,12 +2,18 @@ package io.github.baltowolf.freebookreader;
 
 import static io.github.baltowolf.freebookreader.TransferTest.check;
 
+import android.app.job.JobInfo;
 import android.content.Context;
 import androidx.documentfile.provider.DocumentFile;
+import com.google.android.gms.common.api.ApiException;
+import com.google.android.gms.common.api.CommonStatusCodes;
+import com.google.android.gms.common.api.Status;
 import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeoutException;
 import org.json.*;
 
 // Exercise the production Drive transport and merge code without a Google account.
@@ -257,7 +263,69 @@ final class DriveTest {
     check(
         Library.digest(new FileInputStream(localFont)).equals(DriveSync.hash(font)), "font retry");
     log.append(" drive-stats+font-integrity");
+    JobInfo periodic = Sync.plan(c, true, Sync.PERIODIC);
+    JobInfo push = Sync.plan(c, true, Sync.PUSH);
+    JobInfo local = Sync.plan(c, false, Sync.PERIODIC);
+    check(
+        periodic.isPeriodic()
+            && periodic.getIntervalMillis() == 900000
+            && periodic.isPersisted()
+            && Sync.matches(periodic, Sync.plan(c, true, Sync.PERIODIC)),
+        "drive job schedule");
+    check(
+        local.getIntervalMillis() == 1800000
+            && !Sync.matches(local, periodic)
+            && !Sync.matches(push, periodic),
+        "schedule migration");
+    check(
+        !push.isPeriodic()
+            && push.isPersisted()
+            && push.getMinLatencyMillis() == 60000
+            && push.getMaxExecutionDelayMillis() == 0,
+        "change scheduling");
+    if (android.os.Build.VERSION.SDK_INT >= 28)
+      check(
+          push.getRequiredNetwork() != null
+              && periodic.getRequiredNetwork() != null
+              && local.getRequiredNetwork() == null,
+          "network constraints");
+    check(
+        !DriveSync.LOGIN.equals(
+            DriveSync.authorizationFailure(new TimeoutException()).getMessage()),
+        "timeout must retry");
+    check(
+        !DriveSync.LOGIN.equals(
+            DriveSync.authorizationFailure(
+                    new ExecutionException(
+                        new ApiException(new Status(CommonStatusCodes.NETWORK_ERROR))))
+                .getMessage()),
+        "temporary network failure");
+    check(
+        DriveSync.LOGIN.equals(
+            DriveSync.authorizationFailure(
+                    new ExecutionException(
+                        new ApiException(new Status(CommonStatusCodes.SIGN_IN_REQUIRED))))
+                .getMessage()),
+        "interactive sign-in required");
+    a.prefs.edit().putBoolean("pendingSync", true).apply();
+    Sync.completed(a, Sync.PUSH);
+    long first = a.state().getLong("lastPush");
+    check(
+        !a.state().getBoolean("pendingSync") && first > 0 && a.state().getLong("lastPeriodic") == 0,
+        "push success");
+    Sync.completed(a, Sync.PERIODIC);
+    long last = a.state().getLong("lastPeriodic");
+    Sync.completed(a, 0);
+    check(
+        a.state().getLong("lastPush") == first
+            && last > 0
+            && a.state().getLong("lastPeriodic") == last,
+        "separate status");
+    log.append(" drive-schedule+retry+timestamps");
     Sync.disconnect(a);
+    check(
+        a.state().getLong("lastPush") == 0 && a.state().getLong("lastPeriodic") == 0,
+        "stale sync status");
     check(
         a.state().getInt("driveDevices") == 0
             && a.state().getInt("driveSent") == 0
