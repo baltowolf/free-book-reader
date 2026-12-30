@@ -72,11 +72,56 @@ function select(g, k) {
   key = k
   render()
 }
+// WebView can block direct <img> loads even when the JPEG is an intercepted local asset.
+// Decode visible covers from local bytes and keep the text cover if a file is missing.
+const covers = new IntersectionObserver(
+  (entries) => {
+    for (const { target, isIntersecting } of entries) {
+      if (!isIntersecting) continue
+      covers.unobserve(target)
+      loadCover(target)
+    }
+  },
+  { rootMargin: '500px' },
+)
+const repaired = new Set()
+async function loadCover(target) {
+  const id = target.dataset.cover
+  let url
+  try {
+    const response = await fetch('/cover/' + id)
+    if (!response.ok) throw Error('Нет локальной обложки')
+    const blob = await response.blob()
+    if (!target.isConnected) return
+    const image = new Image()
+    image.alt = ''
+    image.src = url = URL.createObjectURL(blob)
+    await image.decode()
+    if (!target.isConnected) return
+    target.className = 'cover actual'
+    target.replaceChildren(image)
+  } catch {
+    const book = state.rows[id]
+    if (book && !repaired.has(id) && book.size <= 32000000) {
+      repaired.add(id)
+      book.hasCover = false
+      book.inspected = 0
+      save(book, ['hasCover', 'inspected'])
+      if (!active()) metadata([book])
+    }
+  } finally {
+    if (url) URL.revokeObjectURL(url)
+  }
+}
+function observeCovers(list) {
+  for (const node of list.querySelectorAll('.cover[data-cover]:not([data-watched])')) {
+    node.dataset.watched = '1'
+    covers.observe(node)
+  }
+}
 function cover(b) {
-  if (b.hasCover)
-    return '<div class="cover actual"><img loading="lazy" src="/cover/' + esc(b.id) + '" alt=""></div>'
   const t = b.sample ? 0 : Number.parseInt(b.id.slice(0, 4), 16) % 5
-  return `<div class="cover c${t}">${b.sample ? art : `<strong>${esc(b.title.slice(0, 42))}</strong><i></i><small>${esc((b.author || '').slice(0, 28))}</small>`}</div>`
+  return `<div class="cover c${t}" ${b.hasCover ? `data-cover="${esc(b.id)}"` : ''}>${b.sample ? art : `<strong>${esc(b.title.slice(0, 42))}</strong><i></i><small>${esc((b.author || '').slice(0, 28))}</small>`}</div>`
 }
 const read = (b) =>
   openBook(b, () => {
@@ -94,6 +139,7 @@ function libraryList() {
     (b) => !kids || kids.includes(b.id),
   )
   const list = $('#list')
+  covers.disconnect()
   list.className = 'books view' + (kids ? 3 : p.view)
   list.innerHTML =
     visible.slice(0, 100).map(bookCard).join('') ||
@@ -108,6 +154,7 @@ function libraryList() {
           .map(bookCard)
           .join(''),
       )
+      observeCovers(list)
       limit += 100
       if (visible.length > limit)
         list.insertAdjacentHTML(
@@ -136,6 +183,7 @@ function libraryList() {
       ),
     )
   }
+  observeCovers(list)
   if ($('#count')) $('#count').textContent = visible.length
 }
 function sortMenu() {
@@ -555,7 +603,14 @@ function more() {
       'Cloud',
       'Синхронизация',
       cloud,
-      state.cloud ? 'Подключена' : 'Google Диск или другой провайдер',
+      state.cloud
+        ? state.error ||
+            (state.drive
+              ? 'Google Диск · ' + (state.driveEmail || 'Подключён')
+              : state.treeSync
+                ? 'Общая папка'
+                : 'Общий ZIP')
+        : 'Google Диск, общая папка или ZIP',
     ) +
     row(
       'Upload',
@@ -591,7 +646,7 @@ function more() {
           .join('') || '<p>Нет скрытых книг</p>',
       ),
     ) +
-    '<h3>Free Book Reader · 0.2.0</h3>' +
+    '<h3>Free Book Reader · 0.3.0</h3>' +
     row('HandHeart', 'Поддержать проект', () =>
       sheet(
         'Поддержать проект',
@@ -609,11 +664,22 @@ function more() {
   )
 }
 function cloud() {
+  const authorize = () =>
+    confirm(
+      'Подключить Google Диск?',
+      'Книги, включая скрытые, шрифты, настройки и записи будут автоматически передаваться в закрытую папку приложения на Google Диске выбранного аккаунта. При поиске по всему устройству в неё попадут и новые найденные документы. Для обмена используйте тот же аккаунт на другом устройстве.',
+      () => send('drive'),
+    )
+  const provider = state.drive ? 'Google Диск' : state.treeSync ? 'Общая папка' : 'Общий ZIP'
   sheet(
     'Синхронизация',
-    '<p>Подключите одну папку на всех устройствах. Каждый файл будет передан один раз. Для Google Диска можно выбрать общий ZIP через системный проводник. Android должен разрешить запись и повторный доступ.</p><p>Хранилище получит книги, включая скрытые, шрифты, настройки и записи. Используйте закрытую папку вне библиотеки.</p>' +
-      (state.cloud
-        ? row(
+    state.cloud
+      ? '<h3>' +
+          provider +
+          '</h3>' +
+          (state.driveEmail ? '<p>' + esc(state.driveEmail) + '</p>' : '') +
+          (state.error ? '<p>' + esc(state.error) + '</p>' : '') +
+          row(
             'RefreshCw',
             'Синхронизировать сейчас',
             () => {
@@ -621,19 +687,42 @@ function cloud() {
               busy(true)
               send('sync')
             },
-            state.error ||
-              (state.treeSync ? 'Папка · ' : 'ZIP · ') + new Date(state.last).toLocaleString('ru'),
+            'Последний обмен · ' + new Date(state.last).toLocaleString('ru'),
           ) +
-          row('X', 'Отключить', () => {
-            close()
-            send('disconnect')
-          })
-        : row('FolderPlus', 'Общая папка', () => pick(17), 'Синхронизация изменённых данных') +
-          row('Plus', 'Создать общий ZIP', () => pick(15), 'Google Диск или другой провайдер') +
-          row('FolderOpen', 'Подключить существующий ZIP', () => pick(16))),
+          (state.drive
+            ? row(
+                'Cloud',
+                'Подтвердить доступ Google',
+                authorize,
+                'Для смены аккаунта сначала отключите синхронизацию',
+              )
+            : '') +
+          row('X', 'Отключить', () =>
+            confirm(
+              'Отключить синхронизацию?',
+              'Обмен на этом устройстве прекратится. Сохранённые в облаке файлы останутся на месте.',
+              () => send('disconnect'),
+            ),
+          )
+      : '<p>Подключите один способ на всех устройствах. Передаются книги, включая скрытые, шрифты, настройки и записи. Используйте личное хранилище.</p>' +
+          row(
+            'Cloud',
+            'Google Диск',
+            authorize,
+            'Прямой обмен через Drive API · только данные приложения',
+          ) +
+          row('FolderPlus', 'Общая папка', () => pick(17), 'Через системный проводник') +
+          row(
+            'Plus',
+            'Создать общий ZIP',
+            () => pick(15),
+            'Нужен постоянный доступ на чтение и запись',
+          ) +
+          row('FolderOpen', 'Подключить существующий ZIP', () => pick(16)),
   )
 }
 function render() {
+  covers.disconnect()
   const home = $('#home')
   home.innerHTML = `<div class="page">${tab ? '<header><h1>' + titles[tab] + '</h1></header>' : ''}${[library, shelves, notebook, more][tab]()}</div>${kids ? '' : `<nav>${titles.map((v, i) => btn(['LibraryBig', 'Layers', 'NotebookPen', 'Settings'][i], v, () => navigate(i), tab === i ? 'selected' : '')).join('')}</nav>`}`
   if (tab === 2)
@@ -647,8 +736,8 @@ function render() {
       }
   }
 }
-async function metadata() {
-  for (const b of books()) {
+async function metadata(items = books()) {
+  for (const b of items) {
     if (active() || state.rows[b.id] !== b) break
     if (
       b.inspected === 2 ||

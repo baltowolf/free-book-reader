@@ -155,6 +155,7 @@ public class DeviceTest extends Instrumentation {
       Context c = getTargetContext();
       if (!c.getPackageName().endsWith(".debug")) throw new AssertionError("Debug build only");
       TransferTest.run(c, result);
+      DriveTest.run(c, result);
       lib = Library.of(c);
       Sync.disconnect(lib);
       lib.prefs.edit().remove("roots").remove("folders").remove("kids").remove("allFiles").apply();
@@ -245,7 +246,10 @@ public class DeviceTest extends Instrumentation {
       js(
           "q('#f-size').value=26;q('#f-size').dispatchEvent(new"
               + " Event('input'));window.reader.back()");
-      until("getComputedStyle(q('#paper')).fontSize==='26px'&&+q('#seek').max>3");
+      // Page count depends on the display. Check it against the actual column layout.
+      until(
+          "getComputedStyle(q('#paper')).fontSize==='26px'&&+q('#seek').max>=1"
+              + "&&Math.round(q('#paper').scrollWidth/q('#paper').clientWidth)===+q('#seek').max+1");
       result.append(" preview-layout+font");
       js(
           "const s=getSelection(),r=new Range(),n=q('#paper"
@@ -270,8 +274,11 @@ public class DeviceTest extends Instrumentation {
         until("q('#list').classList.contains('view" + view + "')");
       }
       js(
-          "window.reader.back();q('[aria-label=Поиск]').click();q('#query').value='прилива';q('#query').dispatchEvent(new"
+          "window.reader.back();q('[aria-label=Поиск]').click();q('#query').value='pdf';q('#query').dispatchEvent(new"
               + " Event('input'))");
+      until("q('.cover.actual img')?.naturalWidth>0");
+      result.append(" jpeg-cover");
+      js("q('#query').value='прилива';q('#query').dispatchEvent(new" + " Event('input'))");
       until("document.querySelectorAll('.book').length===1");
       js("q('.card .round').click();q('.sheet .flex button[aria-label=Избранное]').click()");
       until("q('.sheet .flex button[aria-label=Избранное]').classList.contains('accent')");

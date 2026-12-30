@@ -10,6 +10,7 @@ import java.util.zip.*;
 import org.json.*;
 
 public class Sync extends JobService {
+  static final int MAX_INDEX = 64 * 1024 * 1024;
   static final long INTERVAL = 30 * 60 * 1000L;
   static final int PERIODIC = 71, PUSH = 72;
   static final String INDEX = "free-reader-v1.json";
@@ -21,6 +22,10 @@ public class Sync extends JobService {
     if (job == null || !job.isPersisted())
       js.schedule(
           new JobInfo.Builder(PERIODIC, new ComponentName(c, Sync.class))
+              .setRequiredNetworkType(
+                  DriveSync.enabled(Library.of(c))
+                      ? JobInfo.NETWORK_TYPE_ANY
+                      : JobInfo.NETWORK_TYPE_NONE)
               .setPeriodic(INTERVAL)
               .setPersisted(true)
               .build());
@@ -32,8 +37,9 @@ public class Sync extends JobService {
     if (js.getPendingJob(PUSH) == null)
       js.schedule(
           new JobInfo.Builder(PUSH, new ComponentName(l.ctx, Sync.class))
+              .setRequiredNetworkType(
+                  DriveSync.enabled(l) ? JobInfo.NETWORK_TYPE_ANY : JobInfo.NETWORK_TYPE_NONE)
               .setMinimumLatency(60000)
-              .setOverrideDeadline(5 * 60000)
               .setPersisted(true)
               .build());
   }
@@ -42,7 +48,15 @@ public class Sync extends JobService {
     JobScheduler js = l.ctx.getSystemService(JobScheduler.class);
     js.cancel(PERIODIC);
     js.cancel(PUSH);
-    l.prefs.edit().remove("cloud").remove("last").remove("error").remove("treeSync").apply();
+    l.prefs
+        .edit()
+        .remove("cloud")
+        .remove("driveOwner")
+        .remove("driveEmail")
+        .remove("last")
+        .remove("error")
+        .remove("treeSync")
+        .apply();
   }
 
   static void run(Library l) throws Exception {
@@ -50,7 +64,8 @@ public class Sync extends JobService {
     try {
       l.scan();
       Uri target = Uri.parse(l.prefs.getString("cloud", ""));
-      if (l.prefs.getBoolean("treeSync", false)) FolderSync.run(l, target);
+      if (DriveSync.enabled(l)) DriveSync.run(l, null);
+      else if (l.prefs.getBoolean("treeSync", false)) FolderSync.run(l, target);
       else sync(l, target, true, true);
       l.prefs.edit().putLong("last", System.currentTimeMillis()).remove("error").apply();
     } catch (Exception e) {
@@ -70,7 +85,7 @@ public class Sync extends JobService {
           try {
             run(Library.of(this));
           } catch (Exception e) {
-            retry = p.getJobId() == PUSH;
+            retry = p.getJobId() == PUSH && !DriveSync.LOGIN.equals(e.getMessage());
           }
           jobFinished(p, retry);
         });
@@ -85,7 +100,12 @@ public class Sync extends JobService {
   static JSONObject exportIndex(Library l) throws Exception {
     JSONObject manifest = new JSONObject(l.rows.toString());
     for (Iterator<String> it = manifest.keys(); it.hasNext(); ) {
-      JSONObject row = manifest.getJSONObject(it.next());
+      String id = it.next();
+      JSONObject row = manifest.getJSONObject(id);
+      // Normalize legacy and locally stamped clocks before hashing a device catalog.
+      row = Revisions.merge(row, row);
+      manifest.put(id, row);
+      row.remove("packed");
       row.remove("sources");
       row.remove("indexed");
       row.remove("inspected");
@@ -95,14 +115,20 @@ public class Sync extends JobService {
   }
 
   static JSONObject parse(InputStream input) throws Exception {
+    return parse(input, null);
+  }
+
+  static JSONObject parse(InputStream input, String expected) throws Exception {
     try (InputStream in = input;
         ByteArrayOutputStream data = new ByteArrayOutputStream()) {
       byte[] buf = new byte[32768];
       int n;
       while ((n = in.read(buf)) != -1) {
-        if (data.size() + n > 64 * 1024 * 1024) throw new IOException("Слишком большой каталог");
+        if (data.size() + n > MAX_INDEX) throw new IOException("Слишком большой каталог");
         data.write(buf, 0, n);
       }
+      if (expected != null && !DriveSync.hash(data.toByteArray()).equals(expected))
+        throw new IOException("Повреждён индекс синхронизации");
       JSONObject parsed = new JSONObject(data.toString("UTF-8"));
       for (Iterator<String> it = parsed.keys(); it.hasNext(); ) {
         String id = it.next();

@@ -145,7 +145,14 @@ public class Speech extends Service {
                   new UtteranceProgressListener() {
                     public void onStart(String id) {}
 
+                    // Required abstract callback on UtteranceProgressListener.
+                    @Deprecated
                     public void onError(String id) {
+                      onError(id, TextToSpeech.ERROR);
+                    }
+
+                    @Override
+                    public void onError(String id, int code) {
                       h.post(
                           () -> {
                             if (id.equals(token)) error();

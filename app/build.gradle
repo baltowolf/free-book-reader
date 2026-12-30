@@ -1,41 +1,53 @@
-plugins { id 'com.android.application' version '8.11.1' }
+plugins {
+    id 'com.android.application' version '9.5.3'
+    // Upgrade the Kotlin tooling used internally by AGP to match Gradle 9.9.
+    id 'org.jetbrains.kotlin.android' version '2.5.0' apply false
+}
 
 android {
-    namespace 'io.github.baltowolf.freebookreader'
-    compileSdk 36
+    namespace = 'io.github.baltowolf.freebookreader'
+    compileSdk = 37
     defaultConfig {
-        applicationId 'io.github.baltowolf.freebookreader'
-        minSdk 26
-        targetSdk 36
-        testInstrumentationRunner 'io.github.baltowolf.freebookreader.DeviceTest'
-        versionCode 2
-        versionName '0.2.0'
+        applicationId = 'io.github.baltowolf.freebookreader'
+        minSdk = 26
+        targetSdk = 37
+        testInstrumentationRunner = 'io.github.baltowolf.freebookreader.DeviceTest'
+        versionCode = 3
+        versionName = '0.3.0'
         buildConfigField 'String', 'DONATE', groovy.json.JsonOutput.toJson(providers.gradleProperty('donateUrl').getOrElse(''))
     }
-    buildTypes.debug.applicationIdSuffix '.debug'
-    buildFeatures { buildConfig true }
+    buildTypes.debug.applicationIdSuffix = '.debug'
+    buildFeatures { buildConfig = true }
     compileOptions {
-        sourceCompatibility JavaVersion.VERSION_17
-        targetCompatibility JavaVersion.VERSION_17
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
     }
-    sourceSets.main.assets.srcDir 'build/web'
+    sourceSets.main.assets.srcDir('build/web')
     if (System.getenv('FBR_KEYSTORE')) {
         signingConfigs {
             production {
-                storeFile file(System.getenv('FBR_KEYSTORE'))
-                storePassword System.getenv('FBR_PASSWORD')
-                keyAlias 'reader'
-                keyPassword System.getenv('FBR_PASSWORD')
+                storeFile = file(System.getenv('FBR_KEYSTORE'))
+                storePassword = System.getenv('FBR_PASSWORD')
+                keyAlias = 'reader'
+                keyPassword = System.getenv('FBR_PASSWORD')
             }
         }
-        buildTypes.release.signingConfig signingConfigs.production
+        buildTypes.release.signingConfig = signingConfigs.production
     }
 }
 tasks.register('bundleWeb', Exec) {
-    workingDir rootDir
+    workingDir = rootDir
     commandLine 'node', 'bundle.mjs'
     inputs.files(fileTree('../web'), '../bundle.mjs', '../package-lock.json')
     outputs.dir('build/web')
 }
-preBuild.dependsOn bundleWeb
-dependencies { implementation 'androidx.documentfile:documentfile:1.0.1'; implementation 'androidx.core:core:1.15.0' }
+tasks.named('preBuild') { dependsOn 'bundleWeb' }
+dependencies {
+    implementation 'androidx.documentfile:documentfile:1.1.0'
+    implementation 'androidx.core:core-ktx:1.20.0'
+    implementation 'com.google.android.gms:play-services-auth:22.0.0'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.compilerArgs.add('-Xlint:deprecation')
+}

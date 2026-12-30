@@ -1,0 +1,240 @@
+package io.github.baltowolf.freebookreader;
+
+import static io.github.baltowolf.freebookreader.TransferTest.check;
+
+import android.content.Context;
+import androidx.documentfile.provider.DocumentFile;
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import org.json.*;
+
+// Exercise the production Drive transport and merge code without a Google account.
+// Replace only HttpURLConnection. All data is generated in isolated test directories.
+final class DriveTest {
+  static final class Server implements DriveApi.Connector {
+    final Map<String, JSONObject> files = new LinkedHashMap<>();
+    final Map<String, byte[]> bytes = new HashMap<>();
+    String account = "reader-A", name;
+    int serial, chunks, pageReads, fail;
+    boolean interrupt, wrongHost;
+    long total;
+    ByteArrayOutputStream data;
+
+    public HttpURLConnection connect(URL url) {
+      return new HttpURLConnection(url) {
+        final ByteArrayOutputStream body = new ByteArrayOutputStream();
+        byte[] result;
+        String location, range;
+
+        public void connect() {}
+
+        public boolean usingProxy() {
+          return false;
+        }
+
+        public void disconnect() {}
+
+        public OutputStream getOutputStream() {
+          return body;
+        }
+
+        public InputStream getInputStream() {
+          return new ByteArrayInputStream(result);
+        }
+
+        public String getHeaderField(String key) {
+          return "Range".equals(key) ? range : location;
+        }
+
+        void reply(JSONObject object) {
+          result = object.toString().getBytes(StandardCharsets.UTF_8);
+        }
+
+        public int getResponseCode() throws IOException {
+          if (responseCode != -1) return responseCode;
+          try {
+            check(
+                !getInstanceFollowRedirects()
+                    && "Bearer test".equals(getRequestProperty("Authorization")),
+                "Drive authorization");
+            check(
+                url.getHost().equals("www.googleapis.com") && url.getProtocol().equals("https"),
+                "Drive origin");
+            String path = url.getPath(), query = url.getQuery();
+            if (fail != 0) return responseCode = fail;
+            if (method.equals("POST")) {
+              check(
+                  path.equals("/upload/drive/v3/files") && query.contains("uploadType=resumable"),
+                  "resumable");
+              JSONObject meta = new JSONObject(body.toString("UTF-8"));
+              check(
+                  "appDataFolder".equals(meta.getJSONArray("parents").getString(0)),
+                  "private space");
+              name = meta.getString("name");
+              total = Long.parseLong(getRequestProperty("X-Upload-Content-Length"));
+              data = new ByteArrayOutputStream();
+              location =
+                  (wrongHost ? "https://invalid.invalid/" : DriveApi.UPLOAD) + "?upload_id=test";
+            } else if (method.equals("PUT")) {
+              if (interrupt) throw new SocketTimeoutException("simulated");
+              check("upload_id=test".equals(query), "session");
+              String expected =
+                  "bytes " + data.size() + "-" + (data.size() + body.size() - 1) + "/" + total;
+              check(expected.equals(getRequestProperty("Content-Range")), "range");
+              chunks++;
+              body.writeTo(data);
+              if (data.size() < total) {
+                range = "bytes=0-" + (data.size() - 1);
+                return responseCode = 308;
+              }
+              check(data.size() == total, "size");
+              String id = "f" + (++serial);
+              byte[] content = data.toByteArray();
+              JSONObject file =
+                  new JSONObject()
+                      .put("id", id)
+                      .put("name", name)
+                      .put("size", String.valueOf(total))
+                      .put("sha256Checksum", DriveSync.hash(content));
+              files.put(id, file);
+              bytes.put(id, content);
+              reply(file);
+            } else if (path.endsWith("/about")) {
+              reply(
+                  new JSONObject()
+                      .put(
+                          "user",
+                          new JSONObject()
+                              .put("permissionId", account)
+                              .put("emailAddress", "test@example.invalid")));
+            } else if (path.equals("/drive/v3/files")) {
+              check(query.contains("spaces=appDataFolder"), "list scope");
+              pageReads++;
+              if (query.contains("pageToken=")) {
+                check(query.contains("next%2Fpage"), "encoded token");
+                reply(new JSONObject().put("files", new JSONArray(files.values())));
+              } else
+                reply(
+                    new JSONObject()
+                        .put("files", new JSONArray())
+                        .put("nextPageToken", "next/page"));
+            } else {
+              String id = path.substring(path.lastIndexOf('/') + 1);
+              if (method.equals("DELETE")) {
+                check(files.get(id).getString("name").startsWith("catalog-"), "delete only index");
+                files.remove(id);
+                bytes.remove(id);
+                return responseCode = 204;
+              }
+              check("alt=media".equals(query) && bytes.containsKey(id), "download");
+              result = bytes.get(id);
+            }
+            return responseCode = 200;
+          } catch (IOException e) {
+            throw e;
+          } catch (Exception e) {
+            throw new AssertionError(e);
+          }
+        }
+      };
+    }
+  }
+
+  interface Action {
+    void execute() throws Exception;
+  }
+
+  static void refused(Action action) throws Exception {
+    try {
+      action.execute();
+      throw new AssertionError("Drive request should fail");
+    } catch (IOException expected) {
+    }
+  }
+
+  static Library library(Context c, File root, String name) {
+    TransferTest.Sandbox ctx = new TransferTest.Sandbox(c, root, name);
+    ctx.getSharedPreferences("access", 0).edit().clear().putBoolean("sample", true).apply();
+    return new Library(ctx);
+  }
+
+  static void run(Context c, StringBuilder log) throws Exception {
+    Server server = new Server();
+    DriveApi api = new DriveApi("test", server);
+    File root = new File(c.getCacheDir(), "drive-" + UUID.randomUUID());
+    Library a = library(c, root, "driveA"), b = library(c, root, "driveB");
+    check(
+        DriveSync.request(a, true).getRequestedScopes().size() == 1
+            && DriveSync.request(a, true)
+                .getRequestedScopes()
+                .get(0)
+                .getScopeUri()
+                .equals("https://www.googleapis.com/auth/drive.appdata"),
+        "minimal scope");
+    File file = new File(a.books, "large.txt");
+    try (OutputStream out = new FileOutputStream(file)) {
+      out.write(new byte[DriveApi.CHUNK + 417]);
+    }
+    String key = a.index(DocumentFile.fromFile(file), "Cases");
+    a.update(TransferTest.clone(a.rows.getJSONObject(key)).put("page", 3).put("read", 1));
+    DriveSync.exchange(a, api);
+    check(
+        server.chunks == 3 && server.files.size() == 2 && server.pageReads == 2,
+        "chunking and pagination");
+    DriveSync.exchange(b, api);
+    check(
+        Library.digest(b.book(key)).equals(key) && b.rows.getJSONObject(key).getInt("page") == 3,
+        "restored book");
+    int count = server.serial;
+    DriveSync.exchange(b, api);
+    check(count == server.serial, "no unchanged uploads");
+    log.append(" drive-scope+chunks+pagination+restore");
+    JSONObject row = b.rows.getJSONObject(key);
+    row.put("page", 8).put("read", 2);
+    server.interrupt = true;
+    refused(() -> DriveSync.exchange(b, api));
+    check(server.files.size() == 3 && server.serial == count, "lost old catalog");
+    server.interrupt = false;
+    DriveSync.exchange(b, api);
+    DriveSync.exchange(a, api);
+    check(
+        a.rows.getJSONObject(key).getInt("page") == 8 && server.files.size() == 3,
+        "resume and merge");
+    int reads = server.pageReads;
+    server.account = "reader-B";
+    refused(() -> DriveSync.exchange(a, api));
+    check(reads == server.pageReads, "wrong user");
+    server.account = "reader-A";
+    for (int status : new int[] {401, 403, 429, 503}) {
+      server.fail = status;
+      refused(() -> DriveSync.exchange(a, api));
+    }
+    server.fail = 0;
+    server.wrongHost = true;
+    refused(() -> api.upload("test", new ByteArrayInputStream(new byte[3]), 3, "unused"));
+    check(reads == server.pageReads, "unexpected side effect");
+    check(!Sync.exportIndex(a).toString().contains("example.invalid"), "account in catalog");
+    log.append(" drive-interruption+retry+account+http-errors");
+    String manifest =
+        server.files.keySet().stream()
+            .filter(k -> server.files.get(k).optString("name").endsWith(".json"))
+            .findFirst()
+            .get();
+    byte[] original = server.bytes.put(manifest, "{}".getBytes(StandardCharsets.UTF_8));
+    String snapshot = a.rows.toString();
+    refused(() -> DriveSync.exchange(a, api));
+    check(snapshot.equals(a.rows.toString()), "corrupt remote index applied");
+    server.bytes.put(manifest, original);
+    check(
+        DriveSync.enabled(a)
+            && "test@example.invalid".equals(DriveSync.request(a, false).getAccount().name),
+        "bound account");
+    Sync.disconnect(a);
+    check(
+        !a.prefs.contains("driveEmail") && !a.prefs.contains("driveOwner") && !DriveSync.enabled(a),
+        "disconnect");
+    log.append(" drive-checksum+disconnect");
+  }
+}

@@ -43,11 +43,8 @@ final class Library {
     }
   }
 
-  private static Library instance;
-
-  static synchronized Library of(Context c) {
-    if (instance == null) instance = new Library(c.getApplicationContext());
-    return instance;
+  static Library of(Context c) {
+    return ((ReaderApp) c.getApplicationContext()).library();
   }
 
   Library(Context c) {
@@ -60,6 +57,17 @@ final class Library {
     try {
       db = new Catalog(dir);
       rows = db.load();
+      // Thumbnail files are disposable. A restore or interrupted write can leave a stale flag.
+      File coverDir = new File(dir, "covers");
+      for (Iterator<String> it = rows.keys(); it.hasNext(); ) {
+        String id = it.next();
+        JSONObject row = rows.getJSONObject(id);
+        if (row.optBoolean("hasCover") && new File(coverDir, id + ".jpg").length() < 8) {
+          row.remove("hasCover");
+          row.remove("inspected");
+          db.put(id, row);
+        }
+      }
       rebuildOwners();
       if (!prefs.getBoolean("sample", false)) {
         File sample = new File(books, "Часы прилива.md");
@@ -423,6 +431,8 @@ final class Library {
         .put("folders", new JSONArray(prefs.getString("folders", "[]")))
         .put("kids", new JSONArray(prefs.getString("kids", "[]")))
         .put("allFiles", allFiles())
+        .put("drive", DriveSync.enabled(this))
+        .put("driveEmail", prefs.getString("driveEmail", ""))
         .put("treeSync", prefs.getBoolean("treeSync", false))
         .put("cloud", prefs.contains("cloud"))
         .put("last", prefs.getLong("last", 0))

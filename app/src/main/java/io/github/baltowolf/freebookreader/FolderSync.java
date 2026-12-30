@@ -22,11 +22,7 @@ final class FolderSync {
     if (folder == null) folder = root.createDirectory(DIR);
     if (folder == null || !folder.isDirectory())
       throw new IOException("Не удалось создать каталог");
-    String device = l.prefs.getString("device", null);
-    if (device == null) {
-      device = UUID.randomUUID().toString();
-      l.prefs.edit().putString("device", device).commit();
-    }
+    String device = DriveSync.device(l);
     String prefix = "catalog-" + device + "-";
     List<DocumentFile> old = new ArrayList<>();
     Map<String, DocumentFile> files = new HashMap<>();

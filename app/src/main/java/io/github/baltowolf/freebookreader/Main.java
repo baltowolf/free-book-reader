@@ -12,6 +12,10 @@ import android.widget.*;
 import androidx.core.content.FileProvider;
 import androidx.core.view.*;
 import androidx.documentfile.provider.DocumentFile;
+import com.google.android.gms.auth.api.identity.*;
+import com.google.android.gms.common.ConnectionResult;
+import com.google.android.gms.common.GoogleApiAvailability;
+import com.google.android.gms.common.api.ApiException;
 import java.io.*;
 import java.util.*;
 import org.json.*;
@@ -22,6 +26,7 @@ public class Main extends Activity {
   private volatile Library lib;
   private boolean ready;
   private int picker;
+  private boolean pendingAuthorization;
   private long refreshed;
   private FrameLayout frame;
   private static final int BOOK = 10,
@@ -31,7 +36,8 @@ public class Main extends Activity {
       RESTORE = 14,
       CLOUD = 15,
       JOIN = 16,
-      TREE = 17;
+      TREE = 17,
+      GOOGLE = 18;
   private boolean storageRequested;
 
   private void updateStorage() {
@@ -51,6 +57,7 @@ public class Main extends Activity {
   @Override
   public void onCreate(Bundle b) {
     super.onCreate(b);
+    if (b != null) picker = b.getInt("picker");
     Library.queue.execute(() -> lib = Library.of(this));
     frame = new FrameLayout(this);
     web = new WebView(this);
@@ -70,7 +77,7 @@ public class Main extends Activity {
         });
     theme("#f8f5ed", true);
     WebSettings s = web.getSettings();
-    s.setJavaScriptEnabled(true);
+    enableReaderScripts(s);
     s.setAllowFileAccess(false);
     s.setAllowContentAccess(false);
     s.setBlockNetworkLoads(true);
@@ -140,6 +147,13 @@ public class Main extends Activity {
       getOnBackInvokedDispatcher().registerOnBackInvokedCallback(0, this::back);
   }
 
+  // Scripts are bundled assets. Block network, file/content URLs and all navigation.
+  // Never expose authorization results or bearer tokens through the JS bridge.
+  @android.annotation.SuppressLint("SetJavaScriptEnabled")
+  private static void enableReaderScripts(WebSettings settings) {
+    settings.setJavaScriptEnabled(true);
+  }
+
   void theme(String color, boolean light) {
     frame.setBackgroundColor(Color.parseColor(color));
     WindowInsetsControllerCompat ctl = WindowCompat.getInsetsController(getWindow(), frame);
@@ -154,6 +168,7 @@ public class Main extends Activity {
 
   // Devices before API 33 use this entry point. The gesture dispatcher is registered in onCreate.
   @android.annotation.SuppressLint("GestureBackNavigation")
+  @Deprecated
   @Override
   public void onBackPressed() {
     back();
@@ -245,6 +260,83 @@ public class Main extends Activity {
     else lib.resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
   }
 
+  @Override
+  protected void onSaveInstanceState(Bundle state) {
+    state.putInt("picker", pendingAuthorization ? 0 : picker);
+    super.onSaveInstanceState(state);
+  }
+
+  private void driveFailure(Exception error) {
+    pendingAuthorization = false;
+    if (isDestroyed()) return;
+    picker = 0;
+    js("busy(false)");
+    String msg = "Не удалось подключить Google Диск. Проверьте сеть и аккаунт Google.";
+    if (error instanceof ApiException e) {
+      int code = e.getStatusCode();
+      msg =
+          switch (code) {
+            case 10, 12500 ->
+                "Google не распознал подпись приложения. Нужна регистрация Android OAuth в Google"
+                    + " Cloud.";
+            case 16, 12501 -> "Вход в Google отменён";
+            default -> msg + " Код " + code;
+          };
+    }
+    message(msg);
+  }
+
+  private void driveAuthorization(AuthorizationResult result) {
+    pendingAuthorization = false;
+    if (isDestroyed()) return;
+    try {
+      if (result.hasResolution()) {
+        picker = GOOGLE;
+        startIntentSenderForResult(
+            Objects.requireNonNull(result.getPendingIntent()).getIntentSender(),
+            GOOGLE,
+            null,
+            0,
+            0,
+            0);
+        return;
+      }
+      String grant = DriveSync.token(result);
+      picker = 0;
+      job(
+          () -> {
+            lib = Library.of(this);
+            lib.scan();
+            DriveSync.run(lib, grant);
+            Sync.schedule(this);
+            publish("");
+            message("Синхронизация с Google Диском включена");
+          });
+    } catch (Exception e) {
+      driveFailure(e);
+    }
+  }
+
+  private void connectDrive() {
+    if (picker != 0) return;
+    if (GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(this)
+        != ConnectionResult.SUCCESS) {
+      message("Для Google Диска обновите сервисы Google Play или выберите общую папку.");
+      return;
+    }
+    picker = GOOGLE;
+    pendingAuthorization = true;
+    js("busy(true)");
+    try {
+      Identity.getAuthorizationClient(this)
+          .authorize(DriveSync.request(lib, true))
+          .addOnSuccessListener(this::driveAuthorization)
+          .addOnFailureListener(this::driveFailure);
+    } catch (Exception e) {
+      driveFailure(e);
+    }
+  }
+
   void pick(int kind) {
     boolean create = kind == EXPORT || kind == CLOUD;
     Intent i =
@@ -268,6 +360,21 @@ public class Main extends Activity {
   protected void onActivityResult(int kind, int result, Intent data) {
     super.onActivityResult(kind, result, data);
     picker = 0;
+    if (kind == GOOGLE) {
+      if (result != RESULT_OK || data == null) {
+        js("busy(false)");
+        message("Вход в Google отменён");
+        return;
+      }
+      js("busy(true)");
+      try {
+        driveAuthorization(
+            Identity.getAuthorizationClient(this).getAuthorizationResultFromIntent(data));
+      } catch (ApiException e) {
+        driveFailure(e);
+      }
+      return;
+    }
     if (result != RESULT_OK || data == null) return;
     js("busy(true)");
     job(
@@ -411,7 +518,11 @@ public class Main extends Activity {
           case "sync":
             job(
                 () -> {
-                  Sync.run(lib);
+                  try {
+                    Sync.run(lib);
+                  } finally {
+                    if (lib.prefs.contains("error")) publish("");
+                  }
                   publish("");
                   message("Данные обновлены");
                 });
@@ -442,6 +553,9 @@ public class Main extends Activity {
   void ui(String op, JSONObject a) throws Exception {
     String text = a.optString("text");
     switch (op) {
+      case "drive":
+        connectDrive();
+        break;
       case "storage":
         if (lib.allFiles()) {
           lib.prefs.edit().putBoolean("allFiles", false).apply();
