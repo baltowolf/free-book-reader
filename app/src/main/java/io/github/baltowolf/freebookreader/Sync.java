@@ -15,7 +15,7 @@ public class Sync extends JobService {
   static final int MAX_INDEX = 64 * 1024 * 1024;
   static final long INTERVAL = 30 * 60 * 1000L, DRIVE_INTERVAL = 15 * 60 * 1000L;
   static final long AFTER_CHANGE = 60_000L;
-  static final int PERIODIC = 71, PUSH = 72, RECHECK = 73, RECOVERY = 74;
+  static final int PERIODIC = 71, PUSH = 72, RECHECK = 73, RECOVERY = 74, CATCH_UP = 75;
   static final long AFTER_PUBLISH = 12_000L;
   static final String INDEX = "free-reader-v1.json";
   static final String BOOK = "[0-9a-f]{64}";
@@ -33,7 +33,9 @@ public class Sync extends JobService {
       long delay =
           !drive
               ? AFTER_CHANGE
-              : id == RECOVERY ? 35_000L : id == RECHECK ? AFTER_PUBLISH : 10_000L;
+              : id == CATCH_UP
+                  ? 120_000L
+                  : id == RECOVERY ? 35_000L : id == RECHECK ? AFTER_PUBLISH : 10_000L;
       job.setMinimumLatency(delay);
       // Allow Android to batch network access within a window. An expired
       // deadline can lift the network constraint, so check again in Work.
@@ -81,13 +83,23 @@ public class Sync extends JobService {
     }
   }
 
+  // One check after leaving a multi-device library. This job is not rearmed by
+  // a successful check. Doze defers it to a permitted maintenance window or wake.
+  static void catchUp(Library l) {
+    if (!DriveSync.enabled(l) || l.prefs.getInt("driveDevices", 0) < 2) return;
+    JobScheduler js = l.ctx.getSystemService(JobScheduler.class);
+    JobInfo check = plan(l.ctx, true, CATCH_UP);
+    if (!matches(js.getPendingJob(CATCH_UP), check)) js.schedule(check);
+  }
+
   static void disconnect(Library l) {
-    l.pulse.invalidate();
+    l.pulse.disconnect();
     JobScheduler js = l.ctx.getSystemService(JobScheduler.class);
     js.cancel(PERIODIC);
     js.cancel(PUSH);
     js.cancel(RECHECK);
     js.cancel(RECOVERY);
+    js.cancel(CATCH_UP);
     l.prefs
         .edit()
         .remove("cloud")
@@ -98,6 +110,7 @@ public class Sync extends JobService {
         .remove("lastRecheck")
         .remove("driveBookmarkCreated")
         .remove("driveBookmarkReceived")
+        .remove("receiptInteractive")
         .remove("drivePublished")
         .remove("lastPeriodic")
         .remove("driveReceived")
@@ -117,7 +130,7 @@ public class Sync extends JobService {
         l.prefs.edit().putLong("last", now).remove("error").remove("pendingSync");
     if (job == PERIODIC) change.putLong("lastPeriodic", now);
     if (job == PUSH || job == RECOVERY) change.putLong("lastPush", now);
-    if (job == RECHECK) change.putLong("lastRecheck", now);
+    if (job == RECHECK || job == CATCH_UP) change.putLong("lastRecheck", now);
     change.apply();
     JobScheduler js = l.ctx.getSystemService(JobScheduler.class);
     if (DriveSync.enabled(l)) {
@@ -134,7 +147,7 @@ public class Sync extends JobService {
   static boolean needsRecheck(Library l, int job) {
     return (job == PUSH
             || job == RECOVERY
-            || (job == PERIODIC && l.prefs.getBoolean("pendingSync", false)))
+            || ((job == PERIODIC || job == CATCH_UP) && l.prefs.getBoolean("pendingSync", false)))
         && DriveSync.enabled(l)
         && l.prefs.getInt("driveDevices", 0) > 1
         && l.prefs.getBoolean("drivePublished", false);
@@ -142,6 +155,10 @@ public class Sync extends JobService {
 
   private static void run(Library l, int job) throws Exception {
     if (!l.prefs.contains("cloud")) return;
+    if (job == CATCH_UP
+        && (!DriveSync.enabled(l)
+            || (!l.prefs.getBoolean("pendingSync", false)
+                && l.pulse.fresh(android.os.SystemClock.elapsedRealtime())))) return;
     if (job == RECOVERY && (!DriveSync.enabled(l) || !l.prefs.getBoolean("pendingSync", false)))
       return;
     if (job == RECHECK && (!DriveSync.enabled(l) || l.prefs.getBoolean("pendingSync", false)))
@@ -173,7 +190,11 @@ public class Sync extends JobService {
     }
   }
 
-  // Android can run both jobs on one service. Only the main looper owns this map.
+  static boolean retryable(int id) {
+    return id == PUSH || id == RECHECK || id == CATCH_UP;
+  }
+
+  // Android can run multiple jobs on one service. Only the main looper owns this map.
   private final Map<Integer, Work> running = new HashMap<>();
 
   private final class Work implements Runnable {
@@ -208,10 +229,10 @@ public class Sync extends JobService {
         if (params.isOverrideDeadlineExpired()
             && DriveSync.enabled(library)
             && getSystemService(android.net.ConnectivityManager.class).getActiveNetwork() == null) {
-          retry = id == PUSH || id == RECHECK;
+          retry = retryable(id);
         } else Sync.run(library, id);
       } catch (Exception failure) {
-        retry = id == PUSH && !DriveSync.LOGIN.equals(failure.getMessage());
+        retry = retryable(id) && !DriveSync.LOGIN.equals(failure.getMessage());
       }
       boolean again = retry;
       new android.os.Handler(getMainLooper())
@@ -237,7 +258,7 @@ public class Sync extends JobService {
   public boolean onStopJob(JobParameters p) {
     Work work = running.remove(p.getJobId());
     if (work != null) work.task.cancel(true);
-    return p.getJobId() == PUSH;
+    return retryable(p.getJobId());
   }
 
   static JSONObject exportIndex(Library l) throws Exception {

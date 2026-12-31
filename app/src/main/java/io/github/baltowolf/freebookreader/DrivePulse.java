@@ -19,6 +19,8 @@ final class DrivePulse {
   private ScheduledFuture<?> timer;
   private long due, lastCheck;
   private boolean visible;
+  private final DriveWake wake;
+  private int retries;
   private int followUps;
   private volatile int session;
   long revision;
@@ -32,10 +34,12 @@ final class DrivePulse {
 
   DrivePulse(Library library) {
     l = library;
+    wake = new DriveWake(library);
   }
 
   void invalidate() {
     session++;
+    retries = 0;
     if (timer != null) timer.cancel(false);
     timer = null;
     seen = Collections.emptySet();
@@ -47,24 +51,52 @@ final class DrivePulse {
     return l.prefs.getBoolean("pendingSync", false);
   }
 
+  void disconnect() {
+    invalidate();
+    wake.observe(false);
+  }
+
+  boolean fresh(long now) {
+    return lastCheck > 0 && now >= lastCheck && now - lastCheck < 15000;
+  }
+
+  void available() {
+    if (transferring || !DriveSync.enabled(l)) return;
+    if (pending() || !fresh(SystemClock.elapsedRealtime())) request(0);
+  }
+
   void edited(boolean mark) {
+    retries = 0;
     request(mark ? 250 : visible ? 12000 : 400);
   }
 
   void visibility(boolean shown) {
     visible = shown;
-    if (pending()) request(150);
-    else if (shown && (lastCheck == 0 || SystemClock.elapsedRealtime() - lastCheck >= 15000))
-      request(600);
+    wake.observe(DriveSync.enabled(l));
+    if (shown) available();
+    else {
+      if (pending()) request(150);
+      Sync.catchUp(l);
+    }
   }
 
   void afterFullSync() {
+    wake.observe(DriveSync.enabled(l));
+    retries = 0;
+    lastCheck = SystemClock.elapsedRealtime();
     if (visible && l.prefs.getInt("driveDevices", 0) > 1) request(45000);
   }
 
   void followUp() {
     followUps = 2;
     request(350);
+  }
+
+  void failed(int epoch) {
+    if (epoch != session || !DriveSync.enabled(l)) return;
+    // A failed future used to end all visible checks until the next lifecycle event.
+    if (retries < 2) request(++retries == 1 ? 2500 : 12000);
+    else if (visible) request(60000);
   }
 
   private void request(long delay) {
@@ -81,8 +113,12 @@ final class DrivePulse {
             () -> {
               try {
                 if (epoch != session
-                    || l.ctx.getSystemService(ConnectivityManager.class).getActiveNetwork() == null)
+                    || l.ctx.getSystemService(android.os.PowerManager.class).isDeviceIdleMode())
                   return;
+                if (l.ctx.getSystemService(ConnectivityManager.class).getActiveNetwork() == null) {
+                  Library.queue.execute(() -> failed(epoch));
+                  return;
+                }
                 String owner = l.prefs.getString("driveOwner", "");
                 if (owner.isEmpty()) return;
                 transferring = true;
@@ -92,6 +128,8 @@ final class DrivePulse {
                 // No credentials, account names or network exceptions in logs.
                 // On interruption the persisted jobs retry via the full sync path.
                 if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+                else if (!DriveSync.LOGIN.equals(failure.getMessage()))
+                  Library.queue.execute(() -> failed(epoch));
               } finally {
                 transferring = false;
               }
@@ -236,6 +274,7 @@ final class DrivePulse {
   }
 
   private void checked() {
+    retries = 0;
     lastCheck = SystemClock.elapsedRealtime();
     l.prefs.edit().putLong("lastQuickCheck", System.currentTimeMillis()).apply();
     if (followUps > 0) {
@@ -264,8 +303,11 @@ final class DrivePulse {
         followUp();
       }
     }
-    if (batch.data == null) checked();
-    else if (devices <= 1) lastCheck = SystemClock.elapsedRealtime();
+    if (batch.data == null) {
+      if (l.prefs.getInt("driveDevices", 0) != devices)
+        l.prefs.edit().putInt("driveDevices", devices).apply();
+      checked();
+    } else if (devices <= 1) lastCheck = SystemClock.elapsedRealtime();
     notifyReader();
   }
 }

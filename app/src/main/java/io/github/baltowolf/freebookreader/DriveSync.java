@@ -218,6 +218,9 @@ final class DriveSync {
           .edit()
           .putLong("driveBookmarkCreated", created)
           .putLong("driveBookmarkReceived", System.currentTimeMillis())
+          .putBoolean(
+              "receiptInteractive",
+              l.ctx.getSystemService(android.os.PowerManager.class).isInteractive())
           .apply();
   }
 
@@ -270,7 +273,7 @@ final class DriveSync {
     String digest = hash(data);
     String next = prefix + digest + ".json";
     boolean published = !own.containsValue(next);
-    if (published) drive.upload(next, new ByteArrayInputStream(data), data.length, digest);
+    if (published) drive.uploadCatalog(next, data, digest);
     // Delete only our own superseded manifests after Drive verified the replacement.
     for (Map.Entry<String, String> old : own.entrySet())
       if (!old.getValue().equals(next)) drive.removeIndex(old.getKey());

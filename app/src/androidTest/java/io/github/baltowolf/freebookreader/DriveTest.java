@@ -245,7 +245,10 @@ final class DriveTest {
     a.update(TransferTest.clone(a.rows.getJSONObject(key)).put("page", 3).put("read", 1));
     DriveSync.exchange(a, api);
     check(
-        server.chunks == 3 && server.files.size() == 2 && server.pageReads == 2,
+        server.chunks == 2
+            && server.multipart == 1
+            && server.files.size() == 2
+            && server.pageReads == 2,
         "chunking and pagination");
     DriveSync.exchange(b, api);
     check(
@@ -521,7 +524,36 @@ final class DriveTest {
     a.pulse.exchange(api, 0, "reader-A");
     check(server.pageReads == pagesBefore, "obsolete session");
     log.append(" multipart+quick-sync+concurrent-edit+stale-session");
+    JobInfo wake = Sync.plan(c, true, Sync.CATCH_UP);
+    check(
+        wake.isPersisted()
+            && !wake.isPeriodic()
+            && wake.getMinLatencyMillis() == 120000
+            && wake.getMaxExecutionDelayMillis() == 140000
+            && Sync.retryable(Sync.CATCH_UP)
+            && Sync.retryable(Sync.RECHECK)
+            && !Sync.retryable(Sync.PERIODIC),
+        "deferred wake job and retry");
+    a.prefs.edit().putInt("driveDevices", 1).apply();
+    Sync.catchUp(a);
+    check(scheduler.getPendingJob(Sync.CATCH_UP) == null, "skip single-device wake job");
+    a.prefs.edit().putInt("driveDevices", 2).apply();
+    Sync.catchUp(a);
+    check(Sync.matches(scheduler.getPendingJob(Sync.CATCH_UP), wake), "wake job scheduled");
+    a.pulse.afterFullSync();
+    long now = android.os.SystemClock.elapsedRealtime();
+    check(a.pulse.fresh(now) && !a.pulse.fresh(now + 15000), "wake coalescing");
+    check(
+        a.state().has("receiptInteractive")
+            && !Sync.exportIndex(a).toString().contains("receiptInteractive"),
+        "local receipt screen state");
+    log.append(" wake-schedule+coalescing+receipt");
     Sync.disconnect(a);
+    check(
+        !a.pulse.fresh(now)
+            && scheduler.getPendingJob(Sync.CATCH_UP) == null
+            && !a.state().has("receiptInteractive"),
+        "disconnect removes wake job");
     check(
         a.state().getLong("lastPush") == 0 && a.state().getLong("lastPeriodic") == 0,
         "stale sync status");

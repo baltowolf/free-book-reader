@@ -451,6 +451,11 @@ final class Library {
         .put("lastRecheck", prefs.getLong("lastRecheck", 0))
         .put("driveBookmarkCreated", prefs.getLong("driveBookmarkCreated", 0))
         .put("driveBookmarkReceived", prefs.getLong("driveBookmarkReceived", 0))
+        .put(
+            "receiptInteractive",
+            prefs.contains("receiptInteractive")
+                ? prefs.getBoolean("receiptInteractive", false)
+                : null)
         .put("lastPeriodic", prefs.getLong("lastPeriodic", 0))
         .put("error", prefs.getString("error", ""))
         .put("donate", BuildConfig.DONATE.startsWith("https://"))

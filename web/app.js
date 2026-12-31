@@ -665,13 +665,14 @@ function more() {
 }
 function autoStatus() {
   const format = (at) => (at ? new Date(at).toLocaleString('ru') : 'пока не было')
+  const precise = (at) => at ? `${format(at)}.${String(new Date(at).getMilliseconds()).padStart(3, '0')}` : format(at)
   return `<section class="auto-status"><strong>Фоновая синхронизация</strong>
     ${state.pendingSync ? '<p>Изменения ожидают отправки</p>' : ''}
     <div>После изменений <span>${format(Math.max(state.lastPush || 0, state.lastQuickPush || 0))}</span></div>
     <div>По расписанию <span>${format(state.lastPeriodic)}</span></div>
     ${state.drive && (state.lastRecheck || state.lastQuickCheck) ? `<div>Проверка изменений <span>${format(Math.max(state.lastRecheck || 0, state.lastQuickCheck || 0))}</span></div>` : ''}
-    ${state.drive && state.driveBookmarkReceived ? `<details><summary>Последняя полученная закладка</summary><div>Создана <span>${format(state.driveBookmarkCreated)}</span></div><div>Получена <span>${format(state.driveBookmarkReceived)}</span></div><small>Время создания зависит от часов другого устройства.</small></details>` : ''}
-    <small>${state.drive ? 'При правках читалка сразу пробует обменяться записями и позициями. ' : ''}Плановая проверка — ${state.drive ? 15 : 30} мин. Время запуска выбирает Android.</small>
+    ${state.drive && state.driveBookmarkReceived ? `<details><summary>Последняя полученная закладка</summary><div>Создана <span>${precise(state.driveBookmarkCreated)}</span></div><div>Получена <span>${precise(state.driveBookmarkReceived)}</span></div><small>${typeof state.receiptInteractive === 'boolean' ? (state.receiptInteractive ? 'При получении экран был активен. ' : 'Получено при погашенном экране. ') : ''}Время создания зависит от часов другого устройства.</small></details>` : ''}
+    <small>${state.drive ? 'После сна читалка проверит изменения, как только Android разрешит доступ к сети. ' : ''}Плановая проверка — ${state.drive ? 15 : 30} мин. Время запуска выбирает Android.</small>
     </section>`
 }
 function cloud() {
