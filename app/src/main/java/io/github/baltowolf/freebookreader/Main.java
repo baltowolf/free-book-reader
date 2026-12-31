@@ -23,7 +23,8 @@ import org.json.*;
 public class Main extends Activity {
   private static final String HOME = "https://reader.invalid/";
   private WebView web;
-  private boolean resumed, initialised;
+  private boolean resumed, initialised, released;
+  private int visibilityVersion;
   private long lastRecovery;
   private volatile Library lib;
   private boolean ready;
@@ -82,8 +83,10 @@ public class Main extends Activity {
 
   private void createReader() {
     if (web != null || isFinishing() || isDestroyed()) return;
+    released = false;
     frame.removeAllViews();
     web = new WebView(this);
+    ((ReaderApp) getApplication()).readerCreated();
     frame.addView(web);
     theme("#f8f5ed", true);
     WebSettings s = web.getSettings();
@@ -124,7 +127,7 @@ public class Main extends Activity {
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     Gravity.CENTER));
-            if (!detail.didCrash()) frame.post(Main.this::recoverReader);
+            frame.post(Main.this::recoverReader);
             return true;
           }
 
@@ -215,13 +218,62 @@ public class Main extends Activity {
   @Override
   protected void onStart() {
     super.onStart();
-    ((ReaderApp) getApplication()).visible.add(this);
+    visibilityVersion++;
+    ReaderApp app = (ReaderApp) getApplication();
+    if (app.visible.add(this) && app.visible.size() == 1)
+      Library.queue.execute(() -> app.library().pulse.visibility(true));
   }
 
   @Override
   protected void onStop() {
-    ((ReaderApp) getApplication()).visible.remove(this);
+    ReaderApp app = (ReaderApp) getApplication();
+    if (app.visible.remove(this) && app.visible.isEmpty())
+      Library.queue.execute(() -> app.library().pulse.visibility(false));
     super.onStop();
+    releaseIdleLibrary();
+  }
+
+  // On small devices, a hidden WebView can be reclaimed before the next
+  // memory trim. Never discard an open book, an editor, a picker or a search.
+  void releaseIdleLibrary() {
+    WebView previous = web;
+    if (previous == null
+        || !ready
+        || resumed
+        || picker != 0
+        || pendingAuthorization
+        || isFinishing()
+        || isDestroyed()) return;
+    ActivityManager memory = getSystemService(ActivityManager.class);
+    ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
+    memory.getMemoryInfo(info);
+    if (!memory.isLowRamDevice() && info.totalMem > 3L * 1024 * 1024 * 1024 && !info.lowMemory)
+      return;
+    int version = visibilityVersion;
+    previous.evaluateJavascript(
+        "window.reader?.canRelease()",
+        safe -> {
+          if (!"true".equals(safe)
+              || version != visibilityVersion
+              || resumed
+              || web != previous
+              || picker != 0
+              || pendingAuthorization
+              || isDestroyed()) return;
+          released = true;
+          disposeReader();
+        });
+  }
+
+  private void disposeReader() {
+    ready = false;
+    WebView previous = web;
+    web = null;
+    if (previous != null) {
+      frame.removeView(previous);
+      previous.removeJavascriptInterface("Device");
+      previous.destroy();
+    }
   }
 
   void syncCompleted() {
@@ -232,6 +284,7 @@ public class Main extends Activity {
   @Override
   protected void onPause() {
     resumed = false;
+    if (web != null) web.onPause();
     super.onPause();
   }
 
@@ -239,7 +292,9 @@ public class Main extends Activity {
   protected void onResume() {
     super.onResume();
     resumed = true;
-    recoverReader();
+    if (released) createReader();
+    else recoverReader();
+    if (web != null) web.onResume();
     if (lib == null) return;
     if (storageRequested && Build.VERSION.SDK_INT >= 30) updateStorage();
     else if (ready && picker == 0) refresh(false);
@@ -247,12 +302,7 @@ public class Main extends Activity {
 
   @Override
   protected void onDestroy() {
-    ready = false;
-    if (web != null) {
-      frame.removeView(web);
-      web.destroy();
-      web = null;
-    }
+    disposeReader();
     super.onDestroy();
   }
 

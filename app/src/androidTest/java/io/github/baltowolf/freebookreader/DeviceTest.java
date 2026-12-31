@@ -367,6 +367,34 @@ public class DeviceTest extends Instrumentation {
         if (web == null || web == previous) throw new AssertionError("renderer recovery");
         until("document.querySelector('nav') && document.querySelectorAll('.book').length>1");
         result.append(" renderer-recovery");
+        until("window.reader.canRelease()");
+        WebView restored = web;
+        runOnMainSync(() -> activity.moveTaskToBack(true));
+        for (int i = 0; i < 80; i++) {
+          runOnMainSync(() -> web = find(activity.getWindow().getDecorView()));
+          if (web == null) break;
+          Thread.sleep(100);
+        }
+        ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
+        c.getSystemService(ActivityManager.class).getMemoryInfo(info);
+        if (info.totalMem <= 3L * 1024 * 1024 * 1024 && web != null)
+          throw new AssertionError("idle WebView retained");
+        boolean unloaded = web == null;
+        runOnMainSync(() -> app.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND));
+        result.append(" background-trim");
+        runOnMainSync(
+            () ->
+                activity.startActivity(
+                    new Intent(activity, Main.class)
+                        .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)));
+        for (int i = 0; i < 90; i++) {
+          runOnMainSync(() -> web = find(activity.getWindow().getDecorView()));
+          if (web != null && (!unloaded || web != restored)) break;
+          Thread.sleep(100);
+        }
+        if (web == null) throw new AssertionError("no WebView after resume");
+        until("document.querySelectorAll('.book').length>1");
+        result.append(unloaded ? " idle-release+resume" : " normal-resume");
       }
       out.putString("stream", "\nPASS" + result + "\n");
       finish(Activity.RESULT_OK, out);

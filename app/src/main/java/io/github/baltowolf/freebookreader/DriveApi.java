@@ -68,7 +68,7 @@ final class DriveApi {
         conn.setFixedLengthStreamingMode(length);
         conn.setRequestProperty("Content-Type", mime);
         if (range != null) conn.setRequestProperty("Content-Range", range);
-        else {
+        else if (total >= 0) {
           conn.setRequestProperty("X-Upload-Content-Type", "application/octet-stream");
           conn.setRequestProperty("X-Upload-Content-Length", Long.toString(total));
         }
@@ -163,6 +163,47 @@ final class DriveApi {
 
   void removeIndex(String id) throws IOException {
     request(path(id), "DELETE", null, 0, null, null, 0).disconnect();
+  }
+
+  // One round trip for small immutable indexes. Large payloads retain
+  // resumable chunking. Do not remove any previous index before verification.
+  void uploadCatalog(String name, byte[] content, String hash) throws Exception {
+    if (content.length > 1024 * 1024) {
+      upload(name, new ByteArrayInputStream(content), content.length, hash);
+      return;
+    }
+    String boundary = "fbr_" + UUID.randomUUID();
+    String metadata =
+        new JSONObject()
+            .put("name", name)
+            .put("parents", new JSONArray().put("appDataFolder"))
+            .toString();
+    ByteArrayOutputStream body = new ByteArrayOutputStream(content.length + 512);
+    body.write(
+        ("--"
+                + boundary
+                + "\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"
+                + metadata
+                + "\r\n--"
+                + boundary
+                + "\r\nContent-Type: application/octet-stream\r\n\r\n")
+            .getBytes(StandardCharsets.UTF_8));
+    body.write(content);
+    body.write(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
+    JSONObject result =
+        json(
+            request(
+                UPLOAD + "?uploadType=multipart&fields=id,sha256Checksum,size",
+                "POST",
+                body.toByteArray(),
+                body.size(),
+                "multipart/related; boundary=" + boundary,
+                null,
+                -1));
+    if (result.optString("id").isEmpty()
+        || result.optLong("size", -1) != content.length
+        || !hash.equalsIgnoreCase(result.optString("sha256Checksum")))
+      throw new IOException("Не удалось подтвердить загрузку каталога");
   }
 
   // Session URI stays in memory. An interrupted job retries missing files on the next run.

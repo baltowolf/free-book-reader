@@ -16,7 +16,7 @@ public class Sync extends JobService {
   static final long INTERVAL = 30 * 60 * 1000L, DRIVE_INTERVAL = 15 * 60 * 1000L;
   static final long AFTER_CHANGE = 60_000L;
   static final int PERIODIC = 71, PUSH = 72, RECHECK = 73, RECOVERY = 74;
-  static final long AFTER_PUBLISH = 90_000L;
+  static final long AFTER_PUBLISH = 12_000L;
   static final String INDEX = "free-reader-v1.json";
   static final String BOOK = "[0-9a-f]{64}";
 
@@ -30,11 +30,14 @@ public class Sync extends JobService {
             .setRequiredNetworkType(drive ? JobInfo.NETWORK_TYPE_ANY : JobInfo.NETWORK_TYPE_NONE);
     if (id == PERIODIC) job.setPeriodic(drive ? DRIVE_INTERVAL : INTERVAL);
     else {
-      long delay = id == RECOVERY ? 130_000L : id == RECHECK ? AFTER_PUBLISH : AFTER_CHANGE;
+      long delay =
+          !drive
+              ? AFTER_CHANGE
+              : id == RECOVERY ? 35_000L : id == RECHECK ? AFTER_PUBLISH : 10_000L;
       job.setMinimumLatency(delay);
       // Allow Android to batch network access within a window. An expired
       // deadline can lift the network constraint, so check again in Work.
-      if (drive) job.setOverrideDeadline(id == RECOVERY ? 145_000L : delay + 60_000L);
+      if (drive) job.setOverrideDeadline(id == RECOVERY ? 55_000L : delay + 20_000L);
     }
     return job.build();
   }
@@ -63,6 +66,7 @@ public class Sync extends JobService {
 
   static void changed(Library l) {
     if (!l.prefs.contains("cloud")) return;
+    l.pulse.revision++;
     // Keep the first change's timer. After a successful run the next edit needs
     // a new timer even if Android still lists the previous job as finishing.
     boolean pending = l.prefs.getBoolean("pendingSync", false);
@@ -78,6 +82,7 @@ public class Sync extends JobService {
   }
 
   static void disconnect(Library l) {
+    l.pulse.invalidate();
     JobScheduler js = l.ctx.getSystemService(JobScheduler.class);
     js.cancel(PERIODIC);
     js.cancel(PUSH);
@@ -87,6 +92,8 @@ public class Sync extends JobService {
         .edit()
         .remove("cloud")
         .remove("pendingSync")
+        .remove("lastQuickPush")
+        .remove("lastQuickCheck")
         .remove("lastPush")
         .remove("lastRecheck")
         .remove("driveBookmarkCreated")
@@ -116,6 +123,7 @@ public class Sync extends JobService {
     if (DriveSync.enabled(l)) {
       if (job != PUSH) js.cancel(PUSH);
       if (job != RECOVERY) js.cancel(RECOVERY);
+      l.pulse.afterFullSync();
     }
   }
 
@@ -151,6 +159,7 @@ public class Sync extends JobService {
       if (recheck) {
         JobScheduler js = l.ctx.getSystemService(JobScheduler.class);
         js.schedule(plan(l.ctx, true, RECHECK));
+        l.pulse.followUp();
       }
     } catch (Exception e) {
       if (Thread.currentThread().isInterrupted()) throw e;
@@ -169,6 +178,7 @@ public class Sync extends JobService {
 
   private final class Work implements Runnable {
     final JobParameters params;
+    final long started = android.os.SystemClock.elapsedRealtime();
     Future<?> task;
 
     Work(JobParameters params) {
@@ -181,6 +191,20 @@ public class Sync extends JobService {
       boolean retry = false;
       try {
         Library library = Library.of(Sync.this);
+        // A bookmark upload can overlap a timer that was armed when
+        // the book opened. Give it time to commit without blocking local
+        // edits or invalidating an already verified transfer.
+        if (DriveSync.enabled(library)
+            && library.pulse.running()
+            && android.os.SystemClock.elapsedRealtime() - started < 12000) {
+          new android.os.Handler(getMainLooper())
+              .postDelayed(
+                  () -> {
+                    if (running.get(id) == this) task = Library.queue.submit(this);
+                  },
+                  350);
+          return;
+        }
         if (params.isOverrideDeadlineExpired()
             && DriveSync.enabled(library)
             && getSystemService(android.net.ConnectivityManager.class).getActiveNetwork() == null) {
@@ -355,22 +379,26 @@ public class Sync extends JobService {
           throw new IOException("Не удалось сохранить копию");
         created.add(move.getValue());
       }
-      synchronized (l) {
-        JSONObject original = l.rows;
-        try {
-          l.rows = staged;
-          l.rebuildOwners();
-          l.save();
-          committed = true;
-        } catch (Exception e) {
-          l.rows = original;
-          l.rebuildOwners();
-          throw e;
-        }
-      }
+      commit(l, staged);
+      committed = true;
     } finally {
       for (File tmp : pending.keySet()) tmp.delete();
       if (!committed) for (File file : created) file.delete();
+    }
+  }
+
+  static void commit(Library l, JSONObject staged) throws Exception {
+    synchronized (l) {
+      JSONObject original = l.rows;
+      try {
+        l.rows = staged;
+        l.rebuildOwners();
+        l.save();
+      } catch (Exception e) {
+        l.rows = original;
+        l.rebuildOwners();
+        throw e;
+      }
     }
   }
 

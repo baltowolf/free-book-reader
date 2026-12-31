@@ -61,7 +61,7 @@ final class DriveSync {
     return new IOException(LOGIN);
   }
 
-  private static String silent(Library l) throws IOException {
+  static String silent(Library l) throws IOException {
     try {
       return token(
           Tasks.await(
@@ -74,6 +74,7 @@ final class DriveSync {
   }
 
   static void run(Library l, String granted) throws Exception {
+    l.pulse.invalidate();
     String current = granted == null ? silent(l) : granted;
     for (int attempt = 0; ; attempt++) {
       try {
@@ -139,58 +140,66 @@ final class DriveSync {
     }
   }
 
-  private static final class StaleCatalog extends IOException {
+  static final class StaleCatalog extends IOException {
     StaleCatalog() {
       super("Каталог на другом устройстве изменился. Повторите обмен позже.");
     }
   }
 
-  private static void exchangeSnapshot(Library l, DriveApi drive, JSONObject user)
-      throws Exception {
-    String owner = user.getString("permissionId");
-    String prefix = "catalog-" + device(l) + "-";
-    JSONObject incoming = new JSONObject();
-    Map<String, String> books = new HashMap<>();
-    Map<String, Sync.Payload> fonts = new HashMap<>();
-    Set<String> devices = new HashSet<>();
-    devices.add(prefix);
-    int[] received = {0};
-    int sent = 0;
-    Map<String, String> own = new LinkedHashMap<>();
-    for (JSONObject file : drive.list()) {
-      String name = file.getString("name"), id = file.getString("id");
-      String digest = file.optString("sha256Checksum", "");
-      if (name.matches("catalog-[a-f0-9-]{36}-[a-f0-9]{64}\\.json")) {
-        if (!name.endsWith("-" + digest + ".json") || digest.length() != 64)
-          throw new IOException("Повреждён индекс Google Диска");
-        JSONObject index;
-        try {
-          index = Sync.parse(drive.download(id), digest);
-        } catch (DriveApi.MissingFile gone) {
-          throw new StaleCatalog();
-        }
-        for (Iterator<String> it = index.keys(); it.hasNext(); ) {
-          String key = it.next();
-          incoming.put(key, Revisions.merge(incoming.optJSONObject(key), index.getJSONObject(key)));
-        }
-        devices.add(name.substring(0, prefix.length()));
-        if (name.startsWith(prefix)) own.put(id, name);
-      } else if (name.matches("[a-f0-9]{64}\\.bin") && name.equals(digest + ".bin")) {
-        books.put(digest, id);
-      } else if (name.startsWith("font-") && digest.matches(Sync.BOOK)) {
-        fonts.put(
-            name.substring(5),
-            new Sync.Payload() {
-              public InputStream open(String k) throws Exception {
-                return drive.download(id);
-              }
+  static final class Snapshot {
+    final JSONObject incoming = new JSONObject();
+    final Map<String, String> books = new HashMap<>();
+    final Map<String, Sync.Payload> fonts = new HashMap<>();
+    final Set<String> devices = new HashSet<>();
+    final Map<String, String> own = new LinkedHashMap<>();
 
-              public String checksum() {
-                return digest;
-              }
-            });
+    Snapshot(String prefix, DriveApi drive, List<JSONObject> files) throws Exception {
+      this(prefix, drive, files, Collections.emptySet());
+    }
+
+    Snapshot(String prefix, DriveApi drive, List<JSONObject> files, Set<String> seen)
+        throws Exception {
+      devices.add(prefix);
+      for (JSONObject file : files) {
+        String name = file.getString("name"), id = file.getString("id");
+        String digest = file.optString("sha256Checksum", "");
+        if (name.matches("catalog-[a-f0-9-]{36}-[a-f0-9]{64}\\.json")) {
+          if (!name.endsWith("-" + digest + ".json") || digest.length() != 64)
+            throw new IOException("Повреждён индекс Google Диска");
+          devices.add(name.substring(0, prefix.length()));
+          if (name.startsWith(prefix)) own.put(id, name);
+          if (seen.contains(name)) continue;
+          JSONObject index;
+          try {
+            index = Sync.parse(drive.download(id), digest);
+          } catch (DriveApi.MissingFile gone) {
+            throw new StaleCatalog();
+          }
+          for (Iterator<String> it = index.keys(); it.hasNext(); ) {
+            String key = it.next();
+            incoming.put(
+                key, Revisions.merge(incoming.optJSONObject(key), index.getJSONObject(key)));
+          }
+        } else if (name.matches("[a-f0-9]{64}\\.bin") && name.equals(digest + ".bin")) {
+          books.put(digest, id);
+        } else if (name.startsWith("font-") && digest.matches(Sync.BOOK)) {
+          fonts.put(
+              name.substring(5),
+              new Sync.Payload() {
+                public InputStream open(String k) throws Exception {
+                  return drive.download(id);
+                }
+
+                public String checksum() {
+                  return digest;
+                }
+              });
+        }
       }
     }
+  }
+
+  static long latestBookmark(Library l, JSONObject incoming) throws Exception {
     // Local receipt time is recorded only for newly imported bookmarks.
     long created = 0;
     for (Iterator<String> it = incoming.keys(); it.hasNext(); ) {
@@ -200,6 +209,30 @@ final class DriveSync {
       if (!m.optBoolean("deleted") && "Закладка".equals(m.optString("type")))
         created = Math.max(created, m.optLong("at"));
     }
+    return created;
+  }
+
+  static void recordReceipt(Library l, long created) {
+    if (created > 0)
+      l.prefs
+          .edit()
+          .putLong("driveBookmarkCreated", created)
+          .putLong("driveBookmarkReceived", System.currentTimeMillis())
+          .apply();
+  }
+
+  private static void exchangeSnapshot(Library l, DriveApi drive, JSONObject user)
+      throws Exception {
+    String owner = user.getString("permissionId");
+    String prefix = "catalog-" + device(l) + "-";
+    Snapshot snapshot = new Snapshot(prefix, drive, drive.list());
+    JSONObject incoming = snapshot.incoming;
+    Map<String, String> books = snapshot.books, own = snapshot.own;
+    Map<String, Sync.Payload> fonts = snapshot.fonts;
+    Set<String> devices = snapshot.devices;
+    int[] received = {0};
+    int sent = 0;
+    long created = latestBookmark(l, incoming);
     Sync.merge(
         l,
         incoming,
@@ -213,12 +246,7 @@ final class DriveSync {
           return drive.download(id);
         },
         fonts);
-    if (created > 0)
-      l.prefs
-          .edit()
-          .putLong("driveBookmarkCreated", created)
-          .putLong("driveBookmarkReceived", System.currentTimeMillis())
-          .apply();
+    recordReceipt(l, created);
     JSONObject catalog = Sync.exportIndex(l);
     for (Iterator<String> it = catalog.keys(); it.hasNext(); ) {
       String key = it.next();

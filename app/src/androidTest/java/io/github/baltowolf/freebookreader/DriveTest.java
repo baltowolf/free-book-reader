@@ -23,7 +23,8 @@ final class DriveTest {
     final Map<String, JSONObject> files = new LinkedHashMap<>();
     final Map<String, byte[]> bytes = new HashMap<>();
     String account = "reader-A", name;
-    int serial, chunks, pageReads, fail, stale;
+    int serial, chunks, pageReads, fail, stale, multipart, downloads;
+    boolean badDigest;
     JSONArray earlierListing;
     boolean interrupt, wrongHost;
     long total;
@@ -71,7 +72,51 @@ final class DriveTest {
                 "Drive origin");
             String path = url.getPath(), query = url.getQuery();
             if (fail != 0) return responseCode = fail;
-            if (method.equals("POST")) {
+            if (method.equals("POST") && query.contains("uploadType=multipart")) {
+              check(path.equals("/upload/drive/v3/files"), "multipart URL");
+              check(
+                  getRequestProperty("X-Upload-Content-Length") == null,
+                  "resumable headers in multipart");
+              String mime = getRequestProperty("Content-Type");
+              check(mime.startsWith("multipart/related; boundary="), "multipart MIME");
+              String sep = "--" + mime.substring(mime.indexOf('=') + 1);
+              String[] sections =
+                  body.toString("UTF-8").split(java.util.regex.Pattern.quote(sep), -1);
+              check(
+                  sections.length == 4 && sections[0].isEmpty() && sections[3].equals("--\r\n"),
+                  "multipart closing");
+              String first = "\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n";
+              String second = "\r\nContent-Type: application/octet-stream\r\n\r\n";
+              check(
+                  sections[1].startsWith(first)
+                      && sections[2].startsWith(second)
+                      && sections[2].endsWith("\r\n"),
+                  "multipart order");
+              JSONObject meta = new JSONObject(sections[1].substring(first.length()));
+              check(
+                  "appDataFolder".equals(meta.getJSONArray("parents").getString(0)),
+                  "multipart scope");
+              byte[] content =
+                  sections[2]
+                      .substring(second.length(), sections[2].length() - 2)
+                      .getBytes(StandardCharsets.UTF_8);
+              String digest = DriveSync.hash(content);
+              check(meta.getString("name").endsWith("-" + digest + ".json"), "multipart digest");
+              if (interrupt) throw new SocketTimeoutException("simulated");
+              String id = "f" + (++serial);
+              JSONObject file =
+                  new JSONObject()
+                      .put("id", id)
+                      .put("name", meta.getString("name"))
+                      .put("size", String.valueOf(content.length))
+                      .put("sha256Checksum", badDigest ? "invalid" : digest);
+              if (!badDigest) {
+                files.put(id, file);
+                bytes.put(id, content);
+              }
+              multipart++;
+              reply(file);
+            } else if (method.equals("POST")) {
               check(
                   path.equals("/upload/drive/v3/files") && query.contains("uploadType=resumable"),
                   "resumable");
@@ -146,6 +191,7 @@ final class DriveTest {
                 return responseCode = 404;
               }
               if (!bytes.containsKey(id)) return responseCode = 404;
+              downloads++;
               check("alt=media".equals(query), "download");
               result = bytes.get(id);
             }
@@ -309,8 +355,8 @@ final class DriveTest {
     JobInfo recovery = scheduler.getPendingJob(Sync.RECOVERY);
     check(
         recovery != null
-            && recovery.getMinLatencyMillis() == 130000
-            && recovery.getMaxExecutionDelayMillis() == 145000
+            && recovery.getMinLatencyMillis() == 35000
+            && recovery.getMaxExecutionDelayMillis() == 55000
             && recovery.isPersisted(),
         "pending recovery");
     Sync.completed(a, 0);
@@ -341,8 +387,8 @@ final class DriveTest {
     check(!Sync.exportIndex(a).toString().contains("driveBookmark"), "local time in manifest");
     JobInfo recheck = Sync.plan(c, true, Sync.RECHECK);
     check(
-        recheck.getMinLatencyMillis() == 90000
-            && recheck.getMaxExecutionDelayMillis() == 150000
+        recheck.getMinLatencyMillis() == 12000
+            && recheck.getMaxExecutionDelayMillis() == 32000
             && !recheck.isPeriodic()
             && recheck.isPersisted(),
         "one delayed recheck");
@@ -364,8 +410,8 @@ final class DriveTest {
     check(
         !push.isPeriodic()
             && push.isPersisted()
-            && push.getMinLatencyMillis() == 60000
-            && push.getMaxExecutionDelayMillis() == 120000
+            && push.getMinLatencyMillis() == 10000
+            && push.getMaxExecutionDelayMillis() == 30000
             && Sync.plan(c, false, Sync.PUSH).getMaxExecutionDelayMillis() == 0,
         "change scheduling");
     if (android.os.Build.VERSION.SDK_INT >= 28)
@@ -414,6 +460,67 @@ final class DriveTest {
             && a.state().getLong("lastPush") >= first,
         "recovered queue");
     log.append(" drive-schedule+retry+recovery+timestamps");
+    // Real metadata path with two independent libraries, no Google account.
+    Sync.completed(b, 0);
+    a.update(TransferTest.clone(markA).put("id", "mark-quick").put("at", 500L));
+    int serialBefore = server.serial;
+    a.pulse.exchange(api, 0, "different-account");
+    server.account = "different-account";
+    a.pulse.exchange(api, 0, "reader-A");
+    check(
+        server.serial == serialBefore && a.state().getBoolean("pendingSync"),
+        "quick account guard");
+    server.account = "reader-A";
+    server.interrupt = true;
+    refused(() -> a.pulse.exchange(api, 0, "reader-A"));
+    check(a.state().getBoolean("pendingSync"), "interrupted quick upload");
+    server.interrupt = false;
+    server.badDigest = true;
+    int manifestsBefore = server.files.size();
+    refused(() -> a.pulse.exchange(api, 0, "reader-A"));
+    check(
+        server.files.size() == manifestsBefore && a.state().getBoolean("pendingSync"),
+        "unverified manifest");
+    server.badDigest = false;
+    server.stale = 1;
+    a.pulse.exchange(api, 0, "reader-A");
+    check(
+        !a.state().getBoolean("pendingSync")
+            && a.state().getLong("lastQuickPush") > 0
+            && scheduler.getPendingJob(Sync.RECHECK) != null,
+        "verified quick upload");
+    b.pulse.exchange(api, 0, "reader-A");
+    check(
+        b.rows.has("mark-quick") && b.state().getLong("driveBookmarkCreated") == 500L,
+        "quick receiving");
+    long firstReceipt = b.state().getLong("driveBookmarkReceived");
+    int uploaded = server.serial, beforeDownload = server.downloads;
+    b.pulse.exchange(api, 0, "reader-A");
+    check(
+        server.serial == uploaded
+            && b.state().getLong("driveBookmarkReceived") == firstReceipt
+            && server.downloads == beforeDownload
+            && server.multipart > 0,
+        "unchanged quick check");
+    b.update(TransferTest.clone(markB).put("id", "mark-newer").put("at", 700L));
+    DrivePulse.Batch earlier =
+        b.pulse.prepare(
+            new DriveSync.Snapshot("catalog-" + DriveSync.device(b) + "-", api, api.list()));
+    b.update(TransferTest.clone(markB).put("id", "mark-later").put("at", 800L));
+    b.pulse.finish(earlier, Collections.emptySet(), 2);
+    check(b.state().getBoolean("pendingSync"), "edit during upload stays pending");
+    b.pulse.exchange(api, 0, "reader-A");
+    a.pulse.exchange(api, 0, "reader-A");
+    check(a.rows.has("mark-later") && a.rows.has("mark-newer"), "quick reverse delivery");
+    DriveSync.Snapshot missing =
+        new DriveSync.Snapshot("catalog-" + DriveSync.device(a) + "-", api, api.list());
+    missing.books.clear();
+    check(a.pulse.prepare(missing) == null, "never pretend missing payloads were transferred");
+    a.pulse.invalidate();
+    int pagesBefore = server.pageReads;
+    a.pulse.exchange(api, 0, "reader-A");
+    check(server.pageReads == pagesBefore, "obsolete session");
+    log.append(" multipart+quick-sync+concurrent-edit+stale-session");
     Sync.disconnect(a);
     check(
         a.state().getLong("lastPush") == 0 && a.state().getLong("lastPeriodic") == 0,
@@ -427,7 +534,10 @@ final class DriveTest {
         !a.prefs.contains("driveEmail") && !a.prefs.contains("driveOwner") && !DriveSync.enabled(a),
         "disconnect");
     check(
-        a.state().getLong("driveBookmarkReceived") == 0 && a.state().getLong("lastRecheck") == 0,
+        a.state().getLong("driveBookmarkReceived") == 0
+            && a.state().getLong("lastRecheck") == 0
+            && a.state().getLong("lastQuickPush") == 0
+            && a.state().getLong("lastQuickCheck") == 0,
         "clear receipt");
     log.append(" drive-checksum+disconnect");
   }

@@ -20,6 +20,7 @@ final class Library {
   }
 
   final Context ctx;
+  final DrivePulse pulse = new DrivePulse(this);
 
   boolean allFiles() {
     return prefs.getBoolean("allFiles", false) && Storage.allowed(ctx);
@@ -445,6 +446,8 @@ final class Library {
         .put("last", prefs.getLong("last", 0))
         .put("pendingSync", prefs.getBoolean("pendingSync", false))
         .put("lastPush", prefs.getLong("lastPush", 0))
+        .put("lastQuickPush", prefs.getLong("lastQuickPush", 0))
+        .put("lastQuickCheck", prefs.getLong("lastQuickCheck", 0))
         .put("lastRecheck", prefs.getLong("lastRecheck", 0))
         .put("driveBookmarkCreated", prefs.getLong("driveBookmarkCreated", 0))
         .put("driveBookmarkReceived", prefs.getLong("driveBookmarkReceived", 0))
@@ -478,5 +481,6 @@ final class Library {
     db.put(id, data);
     rows.put(id, data);
     Sync.changed(this);
+    pulse.edited(id.startsWith("mark-"));
   }
 }
